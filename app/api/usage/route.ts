@@ -1,0 +1,26 @@
+import { NextResponse } from "next/server";
+import { getDatabase } from "../../../lib/mongodb";
+
+const actions = new Set(["smart_import_scan", "smart_import_complete", "ics_import", "ics_export", "calendar_clear"]);
+const sources = new Set(["link", "text", "ics"]);
+const outcomes = new Set(["success", "empty", "error"]);
+const buckets = new Set(["0", "1", "2-5", "6+"]);
+let usageIndexPromise: Promise<string> | undefined;
+
+export async function POST(request: Request) {
+  try {
+    const body = await request.json() as { action?: string; source?: string; outcome?: string; candidateBucket?: string };
+    if (!actions.has(body.action || "") || !outcomes.has(body.outcome || "") || (body.source && !sources.has(body.source)) || (body.candidateBucket && !buckets.has(body.candidateBucket))) return NextResponse.json({ error: "Invalid usage metric" }, { status: 400 });
+
+    const day = new Date().toISOString().slice(0, 10);
+    const metric = { day, action: body.action!, source: body.source || "none", outcome: body.outcome!, candidateBucket: body.candidateBucket || "none" };
+    const db = await getDatabase();
+    const collection = db.collection("usage_daily");
+    usageIndexPromise ??= collection.createIndex({ day: 1, action: 1, source: 1, outcome: 1, candidateBucket: 1 }, { name: "daily_metric", unique: true });
+    await usageIndexPromise;
+    await collection.updateOne(metric, { $inc: { count: 1 }, $set: { updatedAt: new Date() }, $setOnInsert: { createdAt: new Date() } }, { upsert: true });
+    return NextResponse.json({ ok: true }, { status: 202 });
+  } catch {
+    return NextResponse.json({ error: "Usage storage is unavailable" }, { status: 503 });
+  }
+}
