@@ -44,6 +44,7 @@ type SourceKind = "link" | "text";
 type StorageNotice = { reason: "import" | "reload" | "reminder"; autoDismiss: boolean };
 type ImportSelection = { allCandidates: ExtractedEvent[]; includedIds: string[]; monitor?: { url: string; cadence: MonitorCadence } };
 const threeDays = 3 * 24 * 60 * 60 * 1000;
+const storageKey = (suffix: string) => `calendar-scanner-planner-${suffix}`;
 const formatActivityDate = (value: string | null) => value ? activityDateFormatter.format(new Date(value)) : "Not yet";
 const occursOnDate = (event: CalendarEvent, date: string) => {
   const endDate = event.endDate || event.date;
@@ -102,23 +103,23 @@ export default function Home() {
   const todayString = isoDate(today);
 
   useEffect(() => {
-    const firstSeen = window.localStorage.getItem("daymark-first-seen-at");
+    const firstSeen = window.localStorage.getItem(storageKey("first-seen-at"));
     const now = Date.now();
-    if (!firstSeen) window.localStorage.setItem("daymark-first-seen-at", String(now));
-    setLastImportedAt(window.localStorage.getItem("daymark-last-imported-at"));
-    setLastExportedAt(window.localStorage.getItem("daymark-last-exported-at"));
-    const saved = window.localStorage.getItem("daymark-events");
+    if (!firstSeen) window.localStorage.setItem(storageKey("first-seen-at"), String(now));
+    setLastImportedAt(window.localStorage.getItem(storageKey("last-imported-at")));
+    setLastExportedAt(window.localStorage.getItem(storageKey("last-exported-at")));
+    const saved = window.localStorage.getItem(storageKey("events"));
     let hasEvents = false;
-    if (saved) { try { const storedEvents = JSON.parse(saved) as CalendarEvent[]; hasEvents = storedEvents.length > 0; setEvents(storedEvents); } catch { window.localStorage.removeItem("daymark-events"); } }
+    if (saved) { try { const storedEvents = JSON.parse(saved) as CalendarEvent[]; hasEvents = storedEvents.length > 0; setEvents(storedEvents); } catch { window.localStorage.removeItem(storageKey("events")); } }
     const navigation = performance.getEntriesByType("navigation")[0] as PerformanceNavigationTiming | undefined;
-    if (hasEvents && navigation?.type === "reload" && !window.localStorage.getItem("daymark-reload-notice-seen")) { window.localStorage.setItem("daymark-reload-notice-seen", "true"); setStorageNotice({ reason: "reload", autoDismiss: false }); }
-    else if (hasEvents && firstSeen && now - Number(firstSeen) >= threeDays && !window.localStorage.getItem("daymark-reminder-notice-seen")) { window.localStorage.setItem("daymark-reminder-notice-seen", "true"); setStorageNotice({ reason: "reminder", autoDismiss: false }); }
-    try { setMonitoredSources(JSON.parse(window.localStorage.getItem("daymark-monitored-sources") || "[]") as MonitoredSource[]); setPendingMonitorReviews(JSON.parse(window.localStorage.getItem("daymark-monitor-reviews") || "[]") as PendingMonitorReview[]); } catch { window.localStorage.removeItem("daymark-monitored-sources"); window.localStorage.removeItem("daymark-monitor-reviews"); }
+    if (hasEvents && navigation?.type === "reload" && !window.localStorage.getItem(storageKey("reload-notice-seen"))) { window.localStorage.setItem(storageKey("reload-notice-seen"), "true"); setStorageNotice({ reason: "reload", autoDismiss: false }); }
+    else if (hasEvents && firstSeen && now - Number(firstSeen) >= threeDays && !window.localStorage.getItem(storageKey("reminder-notice-seen"))) { window.localStorage.setItem(storageKey("reminder-notice-seen"), "true"); setStorageNotice({ reason: "reminder", autoDismiss: false }); }
+    try { setMonitoredSources(JSON.parse(window.localStorage.getItem(storageKey("monitored-sources")) || "[]") as MonitoredSource[]); setPendingMonitorReviews(JSON.parse(window.localStorage.getItem(storageKey("monitor-reviews")) || "[]") as PendingMonitorReview[]); } catch { window.localStorage.removeItem(storageKey("monitored-sources")); window.localStorage.removeItem(storageKey("monitor-reviews")); }
     setMonitorReady(true);
   }, []);
-  useEffect(() => { window.localStorage.setItem("daymark-events", JSON.stringify(events)); }, [events]);
-  useEffect(() => { monitoredSourcesRef.current = monitoredSources; if (monitorReady) window.localStorage.setItem("daymark-monitored-sources", JSON.stringify(monitoredSources)); }, [monitoredSources, monitorReady]);
-  useEffect(() => { if (monitorReady) window.localStorage.setItem("daymark-monitor-reviews", JSON.stringify(pendingMonitorReviews)); }, [pendingMonitorReviews, monitorReady]);
+  useEffect(() => { window.localStorage.setItem(storageKey("events"), JSON.stringify(events)); }, [events]);
+  useEffect(() => { monitoredSourcesRef.current = monitoredSources; if (monitorReady) window.localStorage.setItem(storageKey("monitored-sources"), JSON.stringify(monitoredSources)); }, [monitoredSources, monitorReady]);
+  useEffect(() => { if (monitorReady) window.localStorage.setItem(storageKey("monitor-reviews"), JSON.stringify(pendingMonitorReviews)); }, [pendingMonitorReviews, monitorReady]);
   useEffect(() => { if (!toast) return; const id = window.setTimeout(() => setToast(""), 2500); return () => window.clearTimeout(id); }, [toast]);
   useEffect(() => { if (!storageNotice?.autoDismiss) return; const id = window.setTimeout(() => setStorageNotice(null), 7500); return () => window.clearTimeout(id); }, [storageNotice]);
 
@@ -130,8 +131,8 @@ export default function Home() {
   const upcoming = useMemo(() => events.filter((event) => event.date >= todayString).sort((a, b) => `${a.date}${a.startTime}`.localeCompare(`${b.date}${b.startTime}`)).slice(0, 3), [events, todayString]);
   const eventsFor = (date: string) => events.filter((event) => occursOnDate(event, date)).map((event) => ({ ...event, date })).sort((a, b) => a.startTime.localeCompare(b.startTime));
   const recordUsage = (metric: UsageMetric) => { if (!analyticsEnabled) return; void fetch("/api/usage", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(metric) }).catch(() => undefined); };
-  const markImported = () => { const importedAt = new Date().toISOString(); window.localStorage.setItem("daymark-last-imported-at", importedAt); setLastImportedAt(importedAt); setStorageNotice({ reason: "import", autoDismiss: true }); };
-  const markExported = () => { const exportedAt = new Date().toISOString(); window.localStorage.setItem("daymark-last-exported-at", exportedAt); setLastExportedAt(exportedAt); };
+  const markImported = () => { const importedAt = new Date().toISOString(); window.localStorage.setItem(storageKey("last-imported-at"), importedAt); setLastImportedAt(importedAt); setStorageNotice({ reason: "import", autoDismiss: true }); };
+  const markExported = () => { const exportedAt = new Date().toISOString(); window.localStorage.setItem(storageKey("last-exported-at"), exportedAt); setLastExportedAt(exportedAt); };
   const monitorCheckInProgress = useRef(false);
   const checkMonitoredSources = useCallback(async (automatic: boolean) => {
     if (monitorCheckInProgress.current) return;
@@ -171,7 +172,7 @@ export default function Home() {
     const hourly = window.setInterval(() => { if (document.visibilityState === "visible") void checkMonitoredSources(true); }, 60 * 60 * 1000);
     const onVisibility = () => {
       if (document.visibilityState !== "visible") return;
-      const key = "daymark-last-monitor-visibility-check"; const last = Number(window.localStorage.getItem(key) || "0");
+      const key = storageKey("last-monitor-visibility-check"); const last = Number(window.localStorage.getItem(key) || "0");
       if (Date.now() - last < 60 * 60 * 1000) return;
       window.localStorage.setItem(key, String(Date.now())); void checkMonitoredSources(true);
     };
@@ -201,7 +202,7 @@ export default function Home() {
   };
   const exportEvents = () => {
     const blob = new Blob([eventsToIcal(events)], { type: "text/calendar;charset=utf-8" });
-    const url = URL.createObjectURL(blob); const link = document.createElement("a"); link.href = url; link.download = "daymark-calendar.ics"; link.click(); URL.revokeObjectURL(url); setToast(`${events.length} event${events.length === 1 ? "" : "s"} exported`);
+    const url = URL.createObjectURL(blob); const link = document.createElement("a"); link.href = url; link.download = "calendar-scanner-planner.ics"; link.click(); URL.revokeObjectURL(url); setToast(`${events.length} event${events.length === 1 ? "" : "s"} exported`);
     if (events.length) markExported();
     recordUsage({ action: "ics_export", source: "ics", outcome: events.length ? "success" : "empty", candidateBucket: candidateBucket(events.length) });
   };
@@ -281,7 +282,7 @@ const openNew = (date = todayString) => {
 
   return <div className="app-shell">
     <header className="topbar"><div className="mx-auto flex h-full max-w-[1440px] items-center justify-between px-[42px] max-[620px]:px-[18px]">
-      <div className="flex items-center gap-3"><div className="brand-mark">D</div><div><div className="serif text-[18px] tracking-[-.03em]">daymark</div><div className="hide-mobile text-[9px] uppercase tracking-[.17em] text-[#91a098]">calendar workspace</div></div></div>
+      <div className="flex items-center gap-3"><div className="brand-mark">C</div><div><div className="serif text-[18px] tracking-[-.03em]">CalendarScannerPlanner</div><div className="hide-mobile text-[9px] uppercase tracking-[.17em] text-[#91a098]">calendar workspace</div></div></div>
       <div className="flex items-center gap-5 text-[11px] text-[#75827b]"><span className="hide-mobile flex items-center gap-2"><span className="h-2 w-2 rounded-full bg-[#65a982]"/> local workspace</span><button className="font-bold text-[#416b59]">Account <span className="ml-1 inline-block rounded-full bg-[#dceae0] px-2 py-1 text-[10px]">demo</span></button></div>
     </div></header>
     {storageNotice && <div className="storage-notice" role="status"><div className="storage-notice-inner"><div><strong>{storageNotice.reason === "import" ? "Saved in this browser" : "Your calendar is local to this browser"}</strong><span>{storageNotice.reason === "import" ? "Export an .ics backup whenever you want a copy outside this browser." : storageNotice.reason === "reload" ? "Your events were restored after this refresh. Export a backup if you need to move or protect them." : "Export an .ics backup to keep a copy outside this browser."}</span></div><div className="storage-notice-actions"><button type="button" className="storage-backup" onClick={exportEvents}>Export backup</button><button type="button" className="storage-notice-close" aria-label="Dismiss storage reminder" onClick={() => setStorageNotice(null)}><Icon name="close" size={15}/></button></div></div></div>}
@@ -289,7 +290,7 @@ const openNew = (date = todayString) => {
       <aside className="sidebar">
         <div className="sidebar-nav"><div className="nav-label mb-3">Workspace</div><button className="sidebar-link active"><Icon name="calendar" size={15}/> My calendar</button><button className="sidebar-link" onClick={openSourceImport}><Icon name="spark" size={15}/> Smart import</button><button className="sidebar-link" onClick={() => setMonitorOpen(true)}><Icon name="refresh" size={15}/> Monitored sources{pendingMonitorReviews.length ? <span className="ml-auto rounded-full bg-[#e5f2e8] px-2 py-0.5 text-[9px] text-[#397355]">{pendingMonitorReviews.length}</span> : null}</button><button className="sidebar-link"><Icon name="pin" size={15}/> Saved places</button></div>
         <div className="calendar-mini"><div className="mb-3 flex items-center justify-between"><span className="serif text-[15px]">{monthFormatter.format(viewDate)}</span><div className="flex gap-1"><button className="button icon !min-h-[25px] !h-[25px] !w-[25px]" aria-label="Previous month" onClick={() => setViewDate(shiftMonth(viewDate, -1))}><span className="rotate-180"><Icon name="chevron" size={12}/></span></button><button className="button icon !min-h-[25px] !h-[25px] !w-[25px]" aria-label="Next month" onClick={() => setViewDate(shiftMonth(viewDate, 1))}><Icon name="chevron" size={12}/></button></div></div><MiniCalendar viewDate={viewDate} todayString={todayString} onChoose={openDayView}/></div>
-        <div className="mt-9 border-t border-[#e2e7e1] pt-5"><div className="nav-label mb-3">Quick note</div><p className="text-[12px] leading-[1.6] text-[#78847d]">Import an <strong className="font-bold text-[#52675c]">.ics</strong> file from any calendar app to bring your plans into Daymark.</p></div>
+        <div className="mt-9 border-t border-[#e2e7e1] pt-5"><div className="nav-label mb-3">Quick note</div><p className="text-[12px] leading-[1.6] text-[#78847d]">Import an <strong className="font-bold text-[#52675c]">.ics</strong> file from any calendar app to bring your plans into CalendarScannerPlanner.</p></div>
       </aside>
       <section className="content">
         <div className="content-head"><div><div className="eyebrow">Your plans, in one place</div><h1 className="title serif">Make room for what matters.</h1><p className="subtitle">A calm space for your schedule, wherever it started.</p></div><div className="actions"><input ref={fileInput} type="file" accept=".ics,text/calendar" className="hidden" onChange={importEvents}/><button className="button smart-import" onClick={openSourceImport}><Icon name="spark" size={14}/> Smart import <span className="smart-import-dot"/></button><div className="split-action"><button className="button split-main" onClick={() => { setOpenMenu(null); fileInput.current?.click(); }}><Icon name="download" size={14}/> Import .ics</button><button type="button" className="button split-caret" aria-label="More import options" aria-expanded={openMenu === "import"} onClick={() => setOpenMenu((menu) => menu === "import" ? null : "import")}><Icon name="chevron" size={13}/></button>{openMenu === "import" && <div className="action-menu"><button type="button" onClick={() => requestClearCalendar("import")}>Clear and import</button></div>}</div><div className="split-action"><button className="button split-main" onClick={() => { setOpenMenu(null); exportEvents(); }}><Icon name="upload" size={14}/> Export .ics</button><button type="button" className="button split-caret" aria-label="More export options" aria-expanded={openMenu === "export"} onClick={() => setOpenMenu((menu) => menu === "export" ? null : "export")}><Icon name="chevron" size={13}/></button>{openMenu === "export" && <div className="action-menu"><button type="button" onClick={() => setOpenMenu(null)}>Select events</button></div>}</div><button className="button clear-calendar" onClick={() => requestClearCalendar("calendar")}><Icon name="trash" size={14}/> Clear calendar</button><button className="button primary" onClick={() => openNew()}><Icon name="plus" size={15}/> Add event</button></div></div>

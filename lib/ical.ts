@@ -18,7 +18,7 @@ export function eventsToIcal(events: CalendarEvent[]) {
   const stamp = new Date().toISOString().replace(/[-:]/g, "").replace(/\.\d{3}/, "");
   const body = events.map((event) => [
     "BEGIN:VEVENT",
-    `UID:${event.id}@daymark`,
+    `UID:${event.id}@calendarscannerplanner`,
     `DTSTAMP:${stamp}`,
     event.allDay ? `DTSTART;VALUE=DATE:${toIcalDay(event.date)}` : `DTSTART:${toIcalDate(event.date, event.startTime)}`,
     event.allDay ? `DTEND;VALUE=DATE:${toIcalDay(addDays(event.endDate || event.date, 1))}` : `DTEND:${toIcalDate(event.endDate || event.date, event.endTime)}`,
@@ -29,7 +29,7 @@ export function eventsToIcal(events: CalendarEvent[]) {
     event.notes ? `DESCRIPTION:${escapeText(event.notes)}` : "",
     "END:VEVENT",
   ].filter(Boolean).join("\r\n")).join("\r\n");
-  return ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//Daymark//Calendar//EN", "CALSCALE:GREGORIAN", body, "END:VCALENDAR", ""].join("\r\n");
+  return ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//CalendarScannerPlanner//Calendar//EN", "CALSCALE:GREGORIAN", body, "END:VCALENDAR", ""].join("\r\n");
 }
 
 export function icalToEvents(input: string): CalendarEvent[] {

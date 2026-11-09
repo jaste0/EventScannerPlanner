@@ -24,5 +24,5 @@ if (uri) {
 export async function getDatabase() {
   if (!clientPromise) throw new Error("MONGODB_URI is not configured");
   const connected = await clientPromise;
-  return connected.db(process.env.MONGODB_DB || "daymark");
+  return connected.db(process.env.MONGODB_DB || "CalendarUsage");
 }
