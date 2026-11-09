@@ -1,14 +1,18 @@
 import { NextResponse } from "next/server";
 import { getDatabase } from "../../../lib/mongodb";
+import { clientAddress, enforceRateLimit, usageLimitPerHour } from "../../../lib/rate-limit";
 
 const actions = new Set(["smart_import_scan", "smart_import_complete", "ics_import", "ics_export", "calendar_clear"]);
-const sources = new Set(["link", "text", "ics"]);
+const sources = new Set(["link", "text", "image", "ics"]);
 const outcomes = new Set(["success", "empty", "error"]);
 const buckets = new Set(["0", "1", "2-5", "6+"]);
 let usageIndexPromise: Promise<string> | undefined;
 
 export async function POST(request: Request) {
   try {
+    if (!process.env.MONGODB_URI || !process.env.RATE_LIMIT_SECRET) return NextResponse.json({ error: "Usage storage is unavailable" }, { status: 503 });
+    const rateLimit = await enforceRateLimit({ scope: "anonymous-usage", identifiers: [clientAddress(request)], limit: usageLimitPerHour, windowMs: 60 * 60 * 1000 });
+    if (!rateLimit.allowed) return NextResponse.json({ error: "Too many usage reports. Please try again later." }, { status: 429, headers: { "Retry-After": String(rateLimit.retryAfterSeconds) } });
     const body = await request.json() as { action?: string; source?: string; outcome?: string; candidateBucket?: string };
     if (!actions.has(body.action || "") || !outcomes.has(body.outcome || "") || (body.source && !sources.has(body.source)) || (body.candidateBucket && !buckets.has(body.candidateBucket))) return NextResponse.json({ error: "Invalid usage metric" }, { status: 400 });
 

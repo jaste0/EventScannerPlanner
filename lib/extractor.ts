@@ -1,9 +1,12 @@
 import { CalendarEvent, EventColor } from "./types";
 import { load } from "cheerio";
+import * as chrono from "chrono-node";
 
 type ExtractionConfidence = "high" | "medium" | "low";
 export type ExtractedFieldAlternative = { value: string; confidence: ExtractionConfidence };
 type AlternativeField = "title" | "date" | "endDate" | "startTime" | "endTime" | "allDay" | "location" | "locationUrl" | "recurrenceRule" | "notes";
+export type TextReviewLine = { index: number; status: "evidence" | "noise" | "neutral"; fields: string[] };
+export type TextReview = { lines: TextReviewLine[] };
 
 export type ExtractedEvent = CalendarEvent & {
   confidence: ExtractionConfidence;
@@ -107,18 +110,40 @@ const dateParts = (raw: string, fallbackDate = new Date()) => {
   const value = raw.trim();
   const iso = value.match(/^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):([\d]{2}))?/);
   if (iso) return { date: `${iso[1]}-${iso[2]}-${iso[3]}`, time: iso[4] ? `${iso[4]}:${iso[5]}` : "09:00", allDay: !iso[4] };
-  const numeric = value.match(/\b(\d{1,2})[\/.\-](\d{1,2})[\/.\-](\d{2,4})\b/);
+  const futureDate = (month: number, day: number, suppliedYear?: string) => {
+    const year = suppliedYear ? Number(suppliedYear) : fallbackDate.getFullYear();
+    const candidate = new Date(year, month - 1, day);
+    // When a listing omits its year, it normally advertises the next upcoming
+    // occurrence. Never quietly turn "May 1" into a date already in the past.
+    if (!suppliedYear && candidate < new Date(fallbackDate.getFullYear(), fallbackDate.getMonth(), fallbackDate.getDate())) candidate.setFullYear(year + 1);
+    return candidate;
+  };
+  const numeric = value.match(/\b(\d{1,2})[\/.\-](\d{1,2})(?:[\/.\-](\d{2,4}))?\b/);
   if (numeric) {
-    const year = Number(numeric[3]) < 100 ? 2000 + Number(numeric[3]) : Number(numeric[3]);
-    return { date: `${year}-${String(Number(numeric[1])).padStart(2, "0")}-${String(Number(numeric[2])).padStart(2, "0")}`, time: "09:00", allDay: true };
+    const suppliedYear = numeric[3] ? String(Number(numeric[3]) < 100 ? 2000 + Number(numeric[3]) : Number(numeric[3])) : undefined;
+    const candidate = futureDate(Number(numeric[1]), Number(numeric[2]), suppliedYear);
+    return { date: `${candidate.getFullYear()}-${String(candidate.getMonth() + 1).padStart(2, "0")}-${String(candidate.getDate()).padStart(2, "0")}`, time: "09:00", allDay: true };
   }
   const monthName = value.match(/\b(January|February|March|April|May|June|July|August|September|October|November|December|Jan\.?|Feb\.?|Mar\.?|Apr\.?|Jun\.?|Jul\.?|Aug\.?|Sep\.?|Sept\.?|Oct\.?|Nov\.?|Dec\.?)\s+(\d{1,2})(?:,?\s*(\d{4}))?/i);
   if (monthName) {
     const month = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"].indexOf(monthName[1].replace(".", "").slice(0, 3).toLowerCase()) + 1;
-    const year = Number(monthName[3] || fallbackDate.getFullYear());
-    return { date: `${year}-${String(month).padStart(2, "0")}-${String(Number(monthName[2])).padStart(2, "0")}`, time: "09:00", allDay: true };
+    const candidate = futureDate(month, Number(monthName[2]), monthName[3]);
+    return { date: `${candidate.getFullYear()}-${String(candidate.getMonth() + 1).padStart(2, "0")}-${String(candidate.getDate()).padStart(2, "0")}`, time: "09:00", allDay: true };
   }
   return null;
+};
+
+// Chrono is a second, independently maintained date reader. We only accept
+// results with an explicit day so casual phrases such as "next week" do not
+// become speculative calendar events.
+const chronoDateRange = (raw: string, fallbackDate = new Date()) => {
+  const parsed = chrono.casual.parse(raw, fallbackDate, { forwardDate: true })
+    .find((result) => result.start.isCertain("day"));
+  if (!parsed) return null;
+  const toIso = (date: Date) => `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
+  const start = parsed.start.date();
+  const end = parsed.end?.date();
+  return { date: toIso(start), endDate: end ? toIso(end) : toIso(start), source: parsed.text };
 };
 
 const timeParts = (raw: string) => {
@@ -186,9 +211,10 @@ const locationFromText = (raw: string, sourceUrl: string) => {
   return { location: "" };
 };
 
-const dateHeadingPattern = /^(?:(?:Sunday|Monday|Tuesday|Wednesday|Thursday|Friday|Saturday)\s*,?\s*)?(?:(?:January|February|March|April|May|June|July|August|September|October|November|December|Jan\.?|Feb\.?|Mar\.?|Apr\.?|Jun\.?|Jul\.?|Aug\.?|Sep\.?|Sept\.?|Oct\.?|Nov\.?|Dec\.?)\s+\d{1,2},?\s+\d{4}|\d{1,2}[\/.\-]\d{1,2}[\/.\-]\d{2,4})$/i;
+const dateHeadingPattern = /^(?:(?:Sunday|Monday|Tuesday|Wednesday|Thursday|Friday|Saturday)\s*,?\s*)?(?:(?:January|February|March|April|May|June|July|August|September|October|November|December|Jan\.?|Feb\.?|Mar\.?|Apr\.?|Jun\.?|Jul\.?|Aug\.?|Sep\.?|Sept\.?|Oct\.?|Nov\.?|Dec\.?)\s+\d{1,2}(?:,?\s+\d{4})?|\d{1,2}[\/.\-]\d{1,2}(?:[\/.\-]\d{2,4})?)$/i;
 const dateTokenPattern = /(?:(?:Sunday|Monday|Tuesday|Wednesday|Thursday|Friday|Saturday)\s*,?\s*)?(?:(?:January|February|March|April|May|June|July|August|September|October|November|December|Jan\.?|Feb\.?|Mar\.?|Apr\.?|Jun\.?|Jul\.?|Aug\.?|Sep\.?|Sept\.?|Oct\.?|Nov\.?|Dec\.?)\s+\d{1,2}(?:,?\s*\d{4})?|\d{1,2}[\/.\-]\d{1,2}[\/.\-]\d{2,4})/gi;
 const dayLabelPattern = /^(?:sun(?:day)?|mon(?:day)?|tue(?:sday)?|wed(?:nesday)?|thu(?:rsday)?|fri(?:day)?|sat(?:urday)?)\.?$/i;
+const dateTimeFragmentPattern = /^(?:(?:january|february|march|april|may|june|july|august|september|october|november|december|jan\.?|feb\.?|mar\.?|apr\.?|jun\.?|jul\.?|aug\.?|sep\.?|sept\.?|oct\.?|nov\.?|dec\.?)|\d{1,2}|(?:sun|mon|tue|wed|thu|fri|sat)(?:day)?\.?|(?:noon|midnight)|\d{1,2}(?::\d{2})?\s*(?:a\.?m\.?|p\.?m\.?)?)$/i;
 // These are generic interface labels, not site-specific venue names. They are
 // useful only when a nearby date/location makes a navigation heading look like
 // an event title.
@@ -208,18 +234,21 @@ const looksLikeLocation = (value: string) => {
   return cityState || addressWithState || streetAddress || uppercasePlace || /\b(?:room|building|center|centre|field|stadium|arena|hall|park|theater|theatre)\b/i.test(line);
 };
 const normalizeCandidateText = (value: string) => value.replace(/^[|,:;•\-–—]+\s*/, "").replace(/[\s|,:;•\-–—]+$/, "").replace(/\s+/g, " ").trim();
-const candidateFromScheduleLine = (line: string, date: string, locationRaw: string, sourceUrl: string, index: number, confidence: "medium" | "low" = "medium"): ExtractedEvent | null => {
+const titleFromScheduleLine = (line: string) => normalizeCandidateText(line
+  .replace(/\b\d{1,2}(?::\d{2})?\s*(?:-|–|—|to)\s*\d{1,2}(?::\d{2})?\s*(?:A\.?M\.?|P\.?M\.?)\b/gi, " ")
+  .replace(/\b\d{1,2}(?::\d{2})?\s*(?:A\.?M\.?|P\.?M\.?)\b/gi, " ")
+  .replace(/\b(?:all\s*day)\b/gi, " ")
+  .replace(/\b(?:at|from)\s*$/i, " ")
+  .replace(/\s+[.]+\s*$/, ""));
+const plausibleScheduleTitle = (value: string) => Boolean(value && !boilerplateLine.test(value) && !dayLabelPattern.test(value) && !dateTimeFragmentPattern.test(value) && !clearlyNonEventLine(value) && !looksLikeLocation(value));
+const candidateFromScheduleLine = (line: string, date: string, locationRaw: string, sourceUrl: string, index: number, confidence: "medium" | "low" = "medium", titleAlternatives: string[] = []): ExtractedEvent | null => {
   const times = timeMatches(line);
   const allDay = /\ball\s*day\b/i.test(line);
-  const title = normalizeCandidateText(line
-    .replace(/\b\d{1,2}(?::\d{2})?\s*(?:-|–|—|to)\s*\d{1,2}(?::\d{2})?\s*(?:A\.?M\.?|P\.?M\.?)\b/gi, " ")
-    .replace(/\b\d{1,2}(?::\d{2})?\s*(?:A\.?M\.?|P\.?M\.?)\b/gi, " ")
-    .replace(/\b(?:all\s*day)\b/gi, " ")
-    .replace(/\b(?:at|from)\s*$/i, " ")
-    .replace(/\s+[.]+\s*$/, ""));
-  if (!title || boilerplateLine.test(title) || dayLabelPattern.test(title) || clearlyNonEventLine(title) || (!times.length && !allDay && looksLikeLocation(title))) return null;
+  const title = titleFromScheduleLine(line);
+  if (!plausibleScheduleTitle(title) || (!times.length && !allDay && looksLikeLocation(title))) return null;
   const inferredLocation = locationFromText(locationRaw, sourceUrl);
   const location = inferredLocation.location || locationRaw;
+  const titleChoices = Array.from(new Set(titleAlternatives.map(titleFromScheduleLine).filter((candidate) => plausibleScheduleTitle(candidate) && identityText(candidate) !== identityText(title))));
   return {
     id: `grouped-${Date.now()}-${index}`,
     title,
@@ -236,6 +265,7 @@ const candidateFromScheduleLine = (line: string, date: string, locationRaw: stri
     confidence,
     evidence: "Date-grouped schedule text",
     sourceUrl,
+    ...(titleChoices.length ? { fieldAlternatives: { title: titleChoices.map((value) => ({ value, confidence })) } } : {}),
   };
 };
 const addExtractionDays = (date: string, amount: number) => {
@@ -466,6 +496,137 @@ const markAlternatives = (events: ExtractedEvent[]) => {
   });
 };
 
+const monthNameWords = "January|February|March|April|May|June|July|August|September|October|November|December|Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec";
+const ocrDatePrefix = new RegExp(`\\b(${monthNameWords})\\.?\\s*(\\d{1,2})(?:,?\\s*(\\d{4}))?`, "i");
+const ocrDayOnly = /^(?:sun(?:day)?|mon(?:day)?|tue(?:sday)?|wed(?:nesday)?|thu(?:rsday)?|fri(?:day)?|sat(?:urday)?)[+.'-]*$/i;
+const ocrWeekdayToken = /\b(?:Sunday|Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sun|Mon|Tue|Tues|Wed|Thu|Thur|Thurs|Fri|Sat)\b[+.'-]*/i;
+const ocrNoise = /^(?:[®©#]+|(?:hot\s*)?event\s*#*|limited seats?(?: available)?|(?:get|buy|find) tickets?|tickets? available|sold out|learn more|details?)$/i;
+
+// OCR often keeps the visual rows but loses the small gaps inside tokens. This
+// fixes only unambiguous date-shaped tokens ("Nov22", "Apr23", or a common
+// I/1 and S/5 misread next to a month), leaving ordinary prose untouched.
+const normalizeOcrScheduleText = (value: string) => value
+  .replace(/\u00a0/g, " ")
+  .replace(new RegExp(`\\b(${monthNameWords})\\.?\\s*([0-3]?\\d|[IiLl|][sS]|[IiLl|]\\d)\\b`, "gi"), (_match, month: string, day: string) => {
+    const corrected = day.replace(/[IiLl|]/g, "1").replace(/[sS]/g, "5");
+    return `${month} ${corrected}`;
+  })
+  .replace(/(\d{1,2}:\d{2})(?=(?:A|P)\.?M\.?\b)/gi, "$1 ")
+  // Do not consume newlines here: a standalone badge often sits between two
+  // cards, and merging those rows would destroy their visual grouping.
+  .replace(/[ \t]*([®©])[ \t]*/g, " $1 ")
+  .replace(/[ \t]+\n/g, "\n");
+
+const cleanOcrLine = (value: string) => normalizeCandidateText(value
+  .replace(/[®©]/g, " ")
+  .replace(/\b(?:limited seats?(?: available)?|(?:get|buy|find) tickets?|tickets? available|sold out|learn more|details?)\b/gi, " "));
+
+const usableOcrTitle = (value: string) => {
+  const line = cleanOcrLine(value);
+  return Boolean(line && line.length >= 3 && !ocrNoise.test(line) && !boilerplateLine.test(line) && !dayLabelPattern.test(line) && !ocrDayOnly.test(line) && !looksLikeLocation(line) && !timeMatches(line).length && !ocrDatePrefix.test(line));
+};
+
+// Build events from repeated, date-led OCR rows. Unlike general prose, a
+// screenshot preserves the reading order of its cards, so the nearby lines are
+// useful evidence: title before/after the date, then time and venue.
+const extractOcrScheduleBlocks = (rawText: string, sourceUrl: string) => {
+  const lines = normalizeOcrScheduleText(rawText).split(/\n+/).map(cleanOcrLine).filter(Boolean);
+  const datedLines = lines.map((line, index) => ({ line, index, match: line.match(ocrDatePrefix) })).filter((item): item is { line: string; index: number; match: RegExpMatchArray } => Boolean(item.match));
+  const results: ExtractedEvent[] = [];
+  datedLines.forEach(({ line, index, match }, eventIndex) => {
+    const parsed = dateParts(match[0]);
+    if (!parsed) return;
+    const nextIndex = datedLines[eventIndex + 1]?.index ?? lines.length;
+    // In many ticket/list cards the title is visually above its date. That
+    // means the line immediately before the next date belongs to the next
+    // card, not the current one.
+    const blockEnd = nextIndex < lines.length && usableOcrTitle(lines[nextIndex - 1]) ? nextIndex - 1 : nextIndex;
+    const block = lines.slice(index, blockEnd);
+    const afterDate = cleanOcrLine(line.slice((match.index || 0) + match[0].length));
+    const previous = lines[index - 1] || "";
+    // Sparse OCR frequently gives a date its own line, then places the card
+    // title immediately below it. Consider that nearby title before falling
+    // back to the preceding line (which can be a page heading or venue name).
+    const followingTitle = block.slice(1).find(usableOcrTitle) || "";
+    const title = usableOcrTitle(afterDate) ? afterDate : followingTitle || (usableOcrTitle(previous) ? previous : "");
+    if (!title) return;
+
+    const times = Array.from(new Set(block.flatMap(timeMatches)));
+    const locationChoices = Array.from(new Set(block
+      .map((blockLine) => cleanOcrLine(blockLine
+        .replace(ocrDatePrefix, "")
+        .replace(ocrWeekdayToken, " ")
+        .replace(/\b(?:noon|midnight)\b|\b\d{1,2}(?::\d{2})?\s*(?:A\.?M\.?|P\.?M\.?)\b/gi, " ")))
+      .filter(looksLikeLocation)
+      .map(cleanOcrLine)
+      .filter(Boolean)));
+    const locationRaw = locationChoices[0] || "";
+    const location = locationFromText(locationRaw, sourceUrl);
+    const notes = block
+      .filter((blockLine) => blockLine !== title && !ocrDatePrefix.test(blockLine) && !timeMatches(blockLine).length && !looksLikeLocation(blockLine) && !ocrNoise.test(blockLine.replace(/[()]/g, "").trim()) && !ocrDayOnly.test(blockLine))
+      .join(" ")
+      .slice(0, 360);
+    const titleAlternatives = [afterDate, previous].filter((candidate) => candidate !== title && usableOcrTitle(candidate));
+    const fieldAlternatives: ExtractedEvent["fieldAlternatives"] = {
+      ...(titleAlternatives.length ? { title: Array.from(new Set(titleAlternatives)).map((value) => ({ value, confidence: "low" as const })) } : {}),
+      ...(locationChoices.length > 1 ? { location: locationChoices.slice(1).map((value) => ({ value, confidence: "low" as const })) } : {}),
+    };
+    results.push({
+      id: `ocr-block-${Date.now()}-${eventIndex}`,
+      title,
+      date: parsed.date,
+      endDate: parsed.date,
+      startTime: times[0] || "09:00",
+      endTime: times[1] || (times[0] ? defaultEndTime(times[0]) : "10:00"),
+      allDay: !times.length,
+      location: location.location || locationRaw,
+      locationType: location.locationType || (locationRaw ? "physical" : undefined),
+      locationUrl: location.locationUrl,
+      notes,
+      color: "blue",
+      // A clear title/date/time trio is already reviewable and useful. Missing
+      // venue information should not hide an otherwise solid OCR candidate.
+      confidence: times.length ? "medium" : "low",
+      evidence: "OCR date-grouped event block",
+      sourceUrl,
+      ...(Object.keys(fieldAlternatives).length ? { fieldAlternatives } : {}),
+    });
+  });
+  return results;
+};
+
+// Some card layouts print the date once, then list additional weekday-labelled
+// rows underneath it. When the weekday falls between two explicit date anchors,
+// infer only that bounded calendar day; otherwise leave it for manual review.
+const extractOcrWeekdayRows = (rawText: string, sourceUrl: string) => {
+  const lines = normalizeOcrScheduleText(rawText).split(/\n+/).map(cleanOcrLine).filter(Boolean);
+  const anchors = lines.map((line, index) => ({ index, date: dateParts(line.match(ocrDatePrefix)?.[0] || "")?.date || "" })).filter((anchor) => Boolean(anchor.date));
+  const weekdayPattern = /\b(Sunday|Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sun|Mon|Tue|Tues|Wed|Thu|Thur|Thurs|Fri|Sat)\b/i;
+  const weekdayNumbers: Record<string, number> = { sun: 0, mon: 1, tue: 2, wed: 3, thu: 4, fri: 5, sat: 6 };
+  const results: ExtractedEvent[] = [];
+  lines.forEach((title, index) => {
+    if (!usableOcrTitle(title) || ocrDatePrefix.test(title)) return;
+    const detail = lines[index + 1] || "";
+    const weekday = detail.match(weekdayPattern)?.[1];
+    const times = timeMatches(detail);
+    if (!weekday || !times.length) return;
+    const previousAnchor = [...anchors].reverse().find((anchor) => anchor.index < index);
+    const nextAnchor = anchors.find((anchor) => anchor.index > index);
+    if (!previousAnchor) return;
+    const date = new Date(`${previousAnchor.date}T12:00:00`);
+    const weekdayNumber = weekdayNumbers[weekday.slice(0, 3).toLowerCase()];
+    date.setDate(date.getDate() + (weekdayNumber - date.getDay() + 7) % 7);
+    const inferredDate = `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
+    if (nextAnchor && inferredDate >= nextAnchor.date) return;
+    const locationRaw = cleanOcrLine(detail
+      .replace(weekdayPattern, " ")
+      .replace(/\b(?:noon|midnight)\b|\b\d{1,2}(?::\d{2})?\s*(?:A\.?M\.?|P\.?M\.?)\b/gi, " "));
+    const location = locationFromText(locationRaw, sourceUrl);
+    results.push({ id: `ocr-weekday-${Date.now()}-${index}`, title, date: inferredDate, endDate: inferredDate, startTime: times[0], endTime: times[1] || defaultEndTime(times[0]), allDay: false, location: location.location || locationRaw, locationType: location.locationType || (locationRaw ? "physical" : undefined), locationUrl: location.locationUrl, notes: "", color: "blue", confidence: "medium", evidence: "OCR weekday schedule row", sourceUrl });
+  });
+  return results;
+};
+
 const mergeDateGroupedEvents = (events: ExtractedEvent[]) => {
   const merged: ExtractedEvent[] = [];
   const latestByKey = new Map<string, ExtractedEvent>();
@@ -519,7 +680,59 @@ export function extractEventsFromHtml(html: string, sourceUrl: string): Extracte
   // them over the author-supplied records.
   const hasStructuredEvents = found.some(isStructuredCandidate);
 
-  // Pass 2: HTML time elements. This catches pages that use semantic HTML but no JSON-LD.
+  // Pass 2: preserve meaningful HTML blocks before flattening the page into
+  // plain text. Event pages often visually group a date heading with cards,
+  // list rows, or table rows. The fetched HTML cannot tell us CSS pixel
+  // positions, but semantic containers and their sibling order are a useful,
+  // general approximation of those visual groups.
+  const $ = load(html);
+  $("script, style, template, nav, footer, header").remove();
+  let blockIndex = 0;
+  const eventBlocks = $("article, li, tr, [data-event], [itemtype*='Event'], [class], [id]").toArray().filter((element) => {
+    const tag = element.tagName.toLowerCase();
+    const descriptor = `${$(element).attr("class") || ""} ${$(element).attr("id") || ""}`;
+    return tag === "article" || tag === "li" || tag === "tr" || /(?:^|[-_\s])(event|calendar|schedule|program|listing)(?:$|[-_\s])/i.test(descriptor);
+  });
+  for (const element of eventBlocks) {
+    const block = $(element).clone();
+    block.find("script, style, template, nav, footer, header").remove();
+    block.find("br").replaceWith("\n");
+    block.find("p, div, li, td, th, time, h1, h2, h3, h4, h5, h6").each((_, child) => { $(child).before("\n").after("\n"); });
+    const lines = decodeHtmlEntities(block.text()).split(/\n+/).map((line) => normalizeCandidateText(line)).filter(Boolean).slice(0, 18);
+    const blockText = lines.join(" ");
+    if (blockText.length < 8 || blockText.length > 900 || clearlyNonEventLine(blockText)) continue;
+
+    const contextTexts = [blockText, ...$(element).prevAll().slice(0, 4).toArray().map((sibling) => plainText($(sibling).text())), ...$(element).parent().prevAll().slice(0, 3).toArray().map((sibling) => plainText($(sibling).text()))];
+    const dateContexts = contextTexts.flatMap((value) => {
+      dateTokenPattern.lastIndex = 0;
+      const token = value.match(dateTokenPattern)?.[0];
+      const standardDate = token ? dateParts(token) : null;
+      if (standardDate) return [{ date: standardDate.date, endDate: standardDate.date, source: token! }];
+      const flexibleDate = chronoDateRange(value);
+      return flexibleDate ? [flexibleDate] : [];
+    });
+    const dateContext = dateContexts[0];
+    if (!dateContext) continue;
+    const date = dateContext.date;
+    const endDate = dateContext.endDate || date;
+    const times = timeMatches(blockText);
+    const allDay = /\ball\s*day\b/i.test(blockText);
+    const title = lines.map((line) => normalizeCandidateText(line
+      .replace(dateContext.source, "")
+      .replace(/\b\d{1,2}(?::\d{2})?\s*(?:-|–|—|to)\s*\d{1,2}(?::\d{2})?\s*(?:A\.?M\.?|P\.?M\.?)\b/gi, " ")
+      .replace(/\b\d{1,2}(?::\d{2})?\s*(?:A\.?M\.?|P\.?M\.?|at)\b/gi, " ")
+      .replace(/\ball\s*day\b/gi, " ")))
+      .find((line) => line.length >= 3 && !looksLikeLocation(line) && !boilerplateLine.test(line) && !dayLabelPattern.test(line) && !dateTimeFragmentPattern.test(line) && !clearlyNonEventLine(line));
+    if (!title) continue;
+    const locationLine = lines.find((line) => line !== title && looksLikeLocation(line));
+    const location = locationFromText(blockText, sourceUrl);
+    const descriptor = `${$(element).attr("class") || ""} ${$(element).attr("id") || ""}`;
+    const semanticBlock = element.tagName.toLowerCase() === "article" || $(element).find("time").length > 0 || /(?:^|[-_\s])event(?:$|[-_\s])/i.test(descriptor);
+    const confidence: "medium" | "low" = (times.length || allDay || semanticBlock) ? "medium" : "low";
+    found.push({ id: `dom-block-${Date.now()}-${blockIndex++}`, title, date, endDate: endDate || date, startTime: allDay || !times.length ? "09:00" : times[0], endTime: allDay || !times.length ? "10:00" : times[1] || defaultEndTime(times[0]), allDay: allDay || !times.length, location: location.location || locationLine || "", locationType: location.locationType || (locationLine ? "physical" : undefined), locationUrl: location.locationUrl, notes: lines.filter((line) => line !== title && line !== locationLine && !line.includes(dateContext.source)).join(" ").slice(0, 360), color: "blue", confidence, evidence: "HTML event block", sourceUrl });
+  }
+
+  // Pass 3: HTML time elements. This catches pages that use semantic HTML but no JSON-LD.
   const timeTags = html.match(/<time\b[^>]*>[\s\S]*?<\/time>/gi) || [];
   timeTags.forEach((tag, index) => {
     const tagPosition = html.indexOf(tag);
@@ -576,11 +789,11 @@ export function extractEventsFromHtml(html: string, sourceUrl: string): Extracte
   const lines = text.split(/\n+/).map((line) => line.trim()).filter(Boolean);
   let activeDate = "";
   let groupedIndex = 0;
-  const addGroupedCandidate = (line: string, date: string, locationRaw = "", confidence: "medium" | "low" = "medium") => {
+  const addGroupedCandidate = (line: string, date: string, locationRaw = "", confidence: "medium" | "low" = "medium", titleAlternatives: string[] = []) => {
     const clauses = line.split(/\s*(?:;|\||•)\s*/).map(normalizeCandidateText).filter(Boolean);
     const hasMultipleTimedClauses = clauses.length > 1 && clauses.filter((clause) => timeMatches(clause).length || /\ball\s*day\b/i.test(clause)).length > 1;
     for (const clause of hasMultipleTimedClauses ? clauses : [line]) {
-      const candidate = candidateFromScheduleLine(normalizeCandidateText(clause), date, locationRaw, sourceUrl, groupedIndex++, confidence);
+      const candidate = candidateFromScheduleLine(normalizeCandidateText(clause), date, locationRaw, sourceUrl, groupedIndex++, confidence, titleAlternatives);
       if (candidate) found.push(candidate);
     }
   };
@@ -603,12 +816,12 @@ export function extractEventsFromHtml(html: string, sourceUrl: string): Extracte
       const weekdayPrefix = before.replace(/[\s,]+$/, "");
       if (before && !boilerplateLine.test(before) && !dayLabelPattern.test(weekdayPrefix)) {
         const afterHasSignal = Boolean(after && (timeMatches(after).length || /\ball\s*day\b/i.test(after) || looksLikeLocation(after)));
-        addGroupedCandidate(afterHasSignal ? `${before} ${after}` : before, firstDate, afterHasSignal && looksLikeLocation(after) ? after : "", afterHasSignal || timeMatches(before).length ? "medium" : "low");
+        addGroupedCandidate(afterHasSignal ? `${before} ${after}` : before, firstDate, afterHasSignal && looksLikeLocation(after) ? after : "", afterHasSignal || timeMatches(before).length ? "medium" : "low", [before, after]);
         consumedAfter = afterHasSignal;
       }
       activeDate = lastDate;
       if (after && !consumedAfter && !dateHeadingPattern.test(line)) {
-        addGroupedCandidate(after, activeDate, nextLocation, timeMatches(after).length || /\ball\s*day\b/i.test(after) ? "medium" : "low");
+        addGroupedCandidate(after, activeDate, nextLocation, timeMatches(after).length || /\ball\s*day\b/i.test(after) ? "medium" : "low", [before, after]);
         if (nextLocation) lineIndex += 1;
       }
       continue;
@@ -647,7 +860,81 @@ export function extractEventsFromHtml(html: string, sourceUrl: string): Extracte
 
 // Text imports intentionally enter the same pipeline as fetched page text. By
 // escaping it first, pasted angle brackets remain text instead of becoming HTML.
-export function extractEventsFromText(text: string): ExtractedEvent[] {
+export function extractEventsFromText(text: string, source: "text" | "image" = "text"): ExtractedEvent[] {
+  const sourceUrl = source === "image" ? "pasted-image-text" : "pasted-text";
   const safeText = escapeTextForHtml(text.replace(/\r\n?/g, "\n"));
-  return extractEventsFromHtml(`<title>Pasted schedule</title>\n<main>${safeText}</main>`, "pasted-text");
+  const generalCandidates = extractEventsFromHtml(`<title>Pasted schedule</title>\n<main>${safeText}</main>`, sourceUrl);
+  if (source !== "image") return generalCandidates;
+
+  const normalized = normalizeOcrScheduleText(text);
+  // Run the ordinary parser on the repaired text too: it catches useful
+  // variants, while the row parser above anchors the primary OCR candidates.
+  const normalizedCandidates = normalized === text ? [] : extractEventsFromHtml(`<title>Pasted schedule</title>\n<main>${escapeTextForHtml(normalized)}</main>`, sourceUrl);
+  const ocrCandidates = [...extractOcrScheduleBlocks(text, sourceUrl), ...extractOcrWeekdayRows(text, sourceUrl)];
+  const ocrDates = new Set(ocrCandidates.map((event) => event.date));
+  // Generic prose parsing remains a useful safety net, but it should not add a
+  // second, weaker interpretation next to a date row we reconstructed already.
+  const supplementalCandidates = [...generalCandidates, ...normalizedCandidates].filter((event) => !ocrDates.has(event.date) && !ocrDayOnly.test(cleanOcrLine(event.title)));
+  return markAlternatives(reconcileCandidates(uniqueEvents([...ocrCandidates, ...supplementalCandidates]))).slice(0, 100);
 }
+
+// This is deliberately a trace of the existing candidates, not a second event
+// classifier. It answers only: which original OCR lines resemble data the
+// successful scan actually used? Whole lines survive OCR repairs better than
+// character offsets (for example, "Novis" becoming "Nov 15").
+const genericInterfaceNoise = (value: string, repetitions: number) => {
+  const line = cleanOcrLine(value).replace(/[()]/g, "").trim();
+  const normalized = normalizeOcrScheduleText(line);
+  const words = identityText(line).split(" ").filter(Boolean);
+  // Never defocus lines that look like independently useful schedule data,
+  // even if the current extraction did not form a candidate from them.
+  if (dateParts(normalized) || timeMatches(normalized).length || looksLikeLocation(normalized)) return false;
+  if (!line || /^[®©™#*•—–\-]+$/.test(line)) return true;
+  if (/^(?:calendar|schedule|events?|upcoming events?|all events?|event details|date|time|location|venue|organizer|search results?)$/i.test(line)) return true;
+  if (/^(?:(?:get|buy|find|view|see|show|learn|read)\s+(?:tickets?|more|details?|now|here)|register(?: now)?|rsvp(?: now)?|sign[ -]?up|log[ -]?in|tickets?(?:\s+available)?|limited seats?(?:\s+available)?|sold out|hot\s*event|share|print|save|add to calendar|follow|like|subscribe|contact us|privacy(?: policy)?|terms(?: of (?:use|service))?|cookie(?: policy| settings)?|copyright|all rights reserved|menu|home|close|back|next|previous)$/i.test(line)) return true;
+  if (/\b(?:%\s*(?:off|discount)|guarantee(?:d)?|starting at|from \$|buy now|book now|advertisement|sponsored)\b/i.test(line)) return true;
+  // Repeated short, non-schedule text is often a card control, badge, or site
+  // chrome. It remains editable and visible—only visually de-emphasized.
+  return repetitions > 1 && words.length > 0 && words.length <= 7;
+};
+const lineIncludesSignal = (line: string, value: string) => {
+  const signal = identityText(value);
+  const content = identityText(line);
+  if (!signal || !content) return false;
+  if (content.includes(signal)) return true;
+  const tokens = meaningfulTokens(value);
+  if (tokens.length < 2) return false;
+  const contentTokens = new Set(meaningfulTokens(line));
+  return tokens.filter((token) => contentTokens.has(token)).length / tokens.length >= 2 / 3;
+};
+
+export const buildImageTextReview = (text: string, events: ExtractedEvent[]): TextReview => {
+  const rawLines = text.replace(/\r\n?/g, "\n").split("\n");
+  const repetitions = new Map<string, number>();
+  rawLines.forEach((line) => {
+    const key = identityText(cleanOcrLine(line));
+    if (key) repetitions.set(key, (repetitions.get(key) || 0) + 1);
+  });
+  return {
+  lines: rawLines.map((rawLine, index) => {
+    const line = normalizeOcrScheduleText(rawLine);
+    const fields = new Set<string>();
+    events.forEach((event) => {
+      const parsedDate = dateParts(line)?.date;
+      if (parsedDate === event.date || parsedDate === event.endDate) fields.add("date");
+      const times = timeMatches(line);
+      if (times.includes(event.startTime) || (!event.allDay && times.includes(event.endTime))) fields.add("time");
+      if (lineIncludesSignal(line, event.title)) fields.add("title");
+      if (event.location && lineIncludesSignal(line, event.location)) fields.add("location");
+      if (event.notes && lineIncludesSignal(line, event.notes)) fields.add("notes");
+    });
+    const key = identityText(cleanOcrLine(rawLine));
+    const isNoise = genericInterfaceNoise(rawLine, repetitions.get(key) || 0);
+    const hasStrongEvidence = ["title", "date", "time", "location"].some((field) => fields.has(field));
+    // A parser may carry a CTA into notes because it was physically near an
+    // event card. Keep a genuine schedule field highlighted, but defocus that
+    // generic note-only text so the review remains useful.
+    return { index, status: isNoise && !hasStrongEvidence ? "noise" as const : fields.size ? "evidence" as const : "neutral" as const, fields: [...fields] };
+  }),
+  };
+};

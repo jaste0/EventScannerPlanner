@@ -2,7 +2,7 @@ import type { Metadata } from "next";
 import "./globals.css";
 
 export const metadata: Metadata = {
-  title: "CalendarScannerPlanner — scan, review, and plan",
+  title: "EventScannerPlanner — scan, review, and plan",
   description: "A focused calendar workspace for scanning public schedules, reviewing results, and exporting events.",
 };
 

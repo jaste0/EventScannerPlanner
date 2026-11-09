@@ -22,6 +22,7 @@ const toSafeLimit = (value: string | undefined, fallback: number) => {
 
 export const importLimitPerHour = toSafeLimit(process.env.RATE_LIMIT_IMPORTS_PER_HOUR, 20);
 export const textImportLimitPerHour = toSafeLimit(process.env.RATE_LIMIT_TEXT_IMPORTS_PER_HOUR, 120);
+export const usageLimitPerHour = toSafeLimit(process.env.RATE_LIMIT_USAGE_PER_HOUR, 240);
 
 export const clientAddress = (request: Request) => {
   const forwarded = request.headers.get("x-forwarded-for")?.split(",")[0]?.trim();
