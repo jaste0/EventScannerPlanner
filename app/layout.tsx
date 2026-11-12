@@ -2,8 +2,8 @@ import type { Metadata } from "next";
 import "./globals.css";
 
 export const metadata: Metadata = {
-  title: "EventScannerPlanner — scan, review, and plan",
-  description: "A focused calendar workspace for scanning public schedules, reviewing results, and exporting events.",
+  title: "EventScannerPlanner — Easy Calendar Builder + Importer",
+  description: "Calendar workspace for scanning schedules and importing events.",
 };
 
 export default function RootLayout({ children }: Readonly<{ children: React.ReactNode }>) {
