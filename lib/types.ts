@@ -1,4 +1,5 @@
 export type EventColor = "green" | "yellow" | "blue" | "coral";
+import type { TimeZoneOptions } from "./event-time";
 
 export type CalendarEvent = {
   id: string;
@@ -14,6 +15,13 @@ export type CalendarEvent = {
   notes: string;
   color: EventColor;
   recurrenceRule?: string;
+  // A one-hour display duration does not mean the source supplied an end.
+  endTimeInferred?: boolean;
+  status?: "cancelled" | "postponed" | "rescheduled";
+  sourceUid?: string;
+  recurrenceId?: string;
+  timeZoneOptions?: TimeZoneOptions;
+  timeZoneChoice?: "local" | "source";
   // These are local-only links to a monitored source. They are ignored by iCalendar export.
   monitorSourceId?: string;
   monitorEventKey?: string;

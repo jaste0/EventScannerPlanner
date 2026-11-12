@@ -22,6 +22,7 @@ const toSafeLimit = (value: string | undefined, fallback: number) => {
 
 export const importLimitPerHour = toSafeLimit(process.env.RATE_LIMIT_IMPORTS_PER_HOUR, 20);
 export const textImportLimitPerHour = toSafeLimit(process.env.RATE_LIMIT_TEXT_IMPORTS_PER_HOUR, 120);
+export const globalScanLimitPerHour = toSafeLimit(process.env.RATE_LIMIT_SCANS_GLOBAL_PER_HOUR, 300);
 export const usageLimitPerHour = toSafeLimit(process.env.RATE_LIMIT_USAGE_PER_HOUR, 240);
 
 export const clientAddress = (request: Request) => {
@@ -41,7 +42,7 @@ const ensureIndexes = async () => {
   indexesPromise ??= Promise.all([
     collection.createIndex({ scope: 1, key: 1, windowStart: 1 }, { name: "rate_limit_window", unique: true }),
     collection.createIndex({ expiresAt: 1 }, { name: "rate_limit_expiry", expireAfterSeconds: 0 }),
-  ]);
+  ]).catch((error) => { indexesPromise = undefined; console.error("Rate-limit index setup failed; a later request can retry."); throw error; });
   await indexesPromise;
   return collection;
 };

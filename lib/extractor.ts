@@ -1,9 +1,12 @@
 import { CalendarEvent, EventColor } from "./types";
 import { load } from "cheerio";
+import type { Element } from "domhandler";
 import * as chrono from "chrono-node";
+import { addCalendarDays, estimatedEnd, isoInTimeZone, timeZoneOptions, validCalendarDate, validClock } from "./event-time";
+import { limitedCandidates, maxScanCandidates, ScanLimitError } from "./scan-limits";
 
 type ExtractionConfidence = "high" | "medium" | "low";
-export type ExtractedFieldAlternative = { value: string; confidence: ExtractionConfidence };
+export type ExtractedFieldAlternative = { value: string; confidence: ExtractionConfidence; source?: "detail" };
 type AlternativeField = "title" | "date" | "endDate" | "startTime" | "endTime" | "allDay" | "location" | "locationUrl" | "recurrenceRule" | "notes";
 export type TextReviewLine = { index: number; status: "evidence" | "noise" | "neutral"; fields: string[] };
 export type TextReview = { lines: TextReviewLine[] };
@@ -11,7 +14,15 @@ export type TextReview = { lines: TextReviewLine[] };
 export type ExtractedEvent = CalendarEvent & {
   confidence: ExtractionConfidence;
   evidence: string;
+  // Supporting observations are separate from merged candidates: agreement
+  // on a few fields is not proof that every field describes the same event.
+  supportingEvidence?: string[];
   sourceUrl: string;
+  eventPageUrl?: string;
+  detailScanned?: boolean;
+  explicitFields?: AlternativeField[];
+  previouslyDetailScanned?: boolean;
+  listingSnapshot?: ExtractedEvent;
   candidateGroupId?: string;
   alternativeReason?: string;
   fieldAlternatives?: Partial<Record<AlternativeField, ExtractedFieldAlternative[]>>;
@@ -24,6 +35,17 @@ export type ExtractedEvent = CalendarEvent & {
 };
 
 type UnknownRecord = Record<string, unknown>;
+
+const eventPageUrl = (raw: string, source: string) => {
+  if (!raw || !/^https?:\/\//i.test(source)) return undefined;
+  try {
+    const url = new URL(raw, source);
+    if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) return undefined;
+    const base = new URL(source);
+    url.hash = ''; base.hash = '';
+    return url.href !== base.href ? url.href : undefined;
+  } catch { return undefined; }
+};
 
 type LocationDetails = {
   label: string;
@@ -98,37 +120,48 @@ const hasEventType = (value: unknown) => {
 };
 
 const findEventObjects = (value: unknown): UnknownRecord[] => {
-  if (Array.isArray(value)) return value.flatMap(findEventObjects);
-  if (!value || typeof value !== "object") return [];
-  const record = value as UnknownRecord;
-  const result = hasEventType(record) ? [record] : [];
-  for (const child of Object.values(record)) result.push(...findEventObjects(child));
+  const result = limitedCandidates<UnknownRecord>(); const pending = [{ value, depth: 0 }]; let visited = 0;
+  while (pending.length) {
+    const current = pending.pop()!;
+    if (++visited > 12000 || current.depth > 64) throw new ScanLimitError("Structured event data is too complex to scan safely.");
+    if (!current.value || typeof current.value !== "object") continue;
+    if (!Array.isArray(current.value) && hasEventType(current.value as UnknownRecord)) result.push(current.value as UnknownRecord);
+    for (const child of Object.values(current.value).reverse()) pending.push({ value: child, depth: current.depth + 1 });
+  }
   return result;
 };
 
 const dateParts = (raw: string, fallbackDate = new Date()) => {
   const value = raw.trim();
   const iso = value.match(/^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):([\d]{2}))?/);
-  if (iso) return { date: `${iso[1]}-${iso[2]}-${iso[3]}`, time: iso[4] ? `${iso[4]}:${iso[5]}` : "09:00", allDay: !iso[4] };
+  if (iso) {
+    const date = `${iso[1]}-${iso[2]}-${iso[3]}`; const time = iso[4] ? `${iso[4]}:${iso[5]}` : "09:00";
+    return validCalendarDate(date) && validClock(time) ? { date, time, allDay: !iso[4] } : null;
+  }
   const futureDate = (month: number, day: number, suppliedYear?: string) => {
     const year = suppliedYear ? Number(suppliedYear) : fallbackDate.getFullYear();
     const candidate = new Date(year, month - 1, day);
+    if (candidate.getFullYear() !== year || candidate.getMonth() !== month - 1 || candidate.getDate() !== day || year < 1000 || year > 9999) return null;
     // When a listing omits its year, it normally advertises the next upcoming
     // occurrence. Never quietly turn "May 1" into a date already in the past.
-    if (!suppliedYear && candidate < new Date(fallbackDate.getFullYear(), fallbackDate.getMonth(), fallbackDate.getDate())) candidate.setFullYear(year + 1);
+    if (!suppliedYear && candidate < new Date(fallbackDate.getFullYear(), fallbackDate.getMonth(), fallbackDate.getDate())) {
+      const next = new Date(year + 1, month - 1, day);
+      if (next.getMonth() !== month - 1 || next.getDate() !== day) return null;
+      return next;
+    }
     return candidate;
   };
   const numeric = value.match(/\b(\d{1,2})[\/.\-](\d{1,2})(?:[\/.\-](\d{2,4}))?\b/);
   if (numeric) {
     const suppliedYear = numeric[3] ? String(Number(numeric[3]) < 100 ? 2000 + Number(numeric[3]) : Number(numeric[3])) : undefined;
     const candidate = futureDate(Number(numeric[1]), Number(numeric[2]), suppliedYear);
-    return { date: `${candidate.getFullYear()}-${String(candidate.getMonth() + 1).padStart(2, "0")}-${String(candidate.getDate()).padStart(2, "0")}`, time: "09:00", allDay: true };
+    return candidate ? { date: `${candidate.getFullYear()}-${String(candidate.getMonth() + 1).padStart(2, "0")}-${String(candidate.getDate()).padStart(2, "0")}`, time: "09:00", allDay: true } : null;
   }
   const monthName = value.match(/\b(January|February|March|April|May|June|July|August|September|October|November|December|Jan\.?|Feb\.?|Mar\.?|Apr\.?|Jun\.?|Jul\.?|Aug\.?|Sep\.?|Sept\.?|Oct\.?|Nov\.?|Dec\.?)\s+(\d{1,2})(?:,?\s*(\d{4}))?/i);
   if (monthName) {
     const month = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"].indexOf(monthName[1].replace(".", "").slice(0, 3).toLowerCase()) + 1;
     const candidate = futureDate(month, Number(monthName[2]), monthName[3]);
-    return { date: `${candidate.getFullYear()}-${String(candidate.getMonth() + 1).padStart(2, "0")}-${String(candidate.getDate()).padStart(2, "0")}`, time: "09:00", allDay: true };
+    return candidate ? { date: `${candidate.getFullYear()}-${String(candidate.getMonth() + 1).padStart(2, "0")}-${String(candidate.getDate()).padStart(2, "0")}`, time: "09:00", allDay: true } : null;
   }
   return null;
 };
@@ -163,8 +196,13 @@ const timeParts = (raw: string) => {
 };
 
 const timeMatches = (raw: string) => {
-  const sharedPeriodRange = raw.match(/\b(\d{1,2})(?::(\d{2}))?\s*(?:-|–|—|to)\s*(\d{1,2})(?::(\d{2}))?\s*(A\.?M\.?|P\.?M\.?)\b/i);
-  if (sharedPeriodRange) return [timeParts(`${sharedPeriodRange[1]}:${sharedPeriodRange[2] || "00"} ${sharedPeriodRange[5]}`), timeParts(`${sharedPeriodRange[3]}:${sharedPeriodRange[4] || "00"} ${sharedPeriodRange[5]}`)];
+  const sharedPeriodRange = raw.match(/\b(\d{1,2})(?::(\d{2}))?\s*(?:[-‐‑‒–—―−]|to)\s*(\d{1,2})(?::(\d{2}))?\s*(A\.?M\.?|P\.?M\.?)\b/i);
+  if (sharedPeriodRange) {
+    let start = timeParts(`${sharedPeriodRange[1]}:${sharedPeriodRange[2] || "00"} ${sharedPeriodRange[5]}`);
+    const end = timeParts(`${sharedPeriodRange[3]}:${sharedPeriodRange[4] || "00"} ${sharedPeriodRange[5]}`);
+    if (start > end) { const hour = (Number(start.slice(0, 2)) + 12) % 24; start = `${String(hour).padStart(2, "0")}${start.slice(2)}`; }
+    return [start, end];
+  }
   return (raw.match(/\b(?:noon|midnight)\b|\b\d{1,2}(?::\d{2})?\s*(?:A\.?M\.?|P\.?M\.?)\b|\b(?:[01]?\d|2[0-3]):[0-5]\d\b/gi) || []).map(timeParts);
 };
 const documentTitle = (html: string) => decodeHtmlEntities(html.match(/<h1\b[^>]*>([\s\S]*?)<\/h1>/i)?.[1]?.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim() || html.match(/<title\b[^>]*>([\s\S]*?)<\/title>/i)?.[1]?.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim() || "Imported schedule");
@@ -200,7 +238,7 @@ const nextWeekday = (weekday: string, time = "23:59") => {
 
 const defaultEndTime = (startTime: string) => {
   const [hour, minute] = startTime.split(":").map(Number);
-  return `${String(Math.min(hour + 1, 23)).padStart(2, "0")}:${String(minute).padStart(2, "0")}`;
+  return `${String((hour + 1) % 24).padStart(2, "0")}:${String(minute).padStart(2, "0")}`;
 };
 
 const locationFromText = (raw: string, sourceUrl: string) => {
@@ -221,9 +259,24 @@ const dateTimeFragmentPattern = /^(?:(?:january|february|march|april|may|june|ju
 const boilerplateLine = /^(?:calendar|composite calendar|schedule|events?|print|week of|previous|next|today|search|menu|home|about|contact|directions|navigation|tickets?|venues?)$/i;
 const navigationActionPattern = /^(?:view|buy|click|learn more|read more|see|open|close|back|next|previous)\b/i;
 const breadcrumbFragmentPattern = /^(?:[›»]\s*)|(?:\s*[›»])$/;
-const promotionalCopyPattern = /(?:\b\d{1,3}%\b|\bguarantee(?:d)?\b|\bbacked by\b|\bcovered\b|\bstarting at\b|\bbook now\b)/i;
+const promotionalCopyPattern = /(?:\b\d{1,3}%\b|\bguarantee(?:d)?\b|\bbacked by\b|\bcovered\b|\bstarting at\b|\bbook now\b|\b(?:from|starting at)\s+\$[\d,.]+|\b(?:hot\s*)?event\s*#*\b|\btickets? available\b)/i;
 const disclaimerPattern = /\b(?:resale marketplace|all rights reserved|privacy policy|terms of (?:use|service))\b/i;
 const clearlyNonEventLine = (value: string) => navigationActionPattern.test(value) || breadcrumbFragmentPattern.test(value) || promotionalCopyPattern.test(value) || disclaimerPattern.test(value);
+const isDateTimeOnly = (value: string) => {
+  dateTokenPattern.lastIndex = 0;
+  const remainder = value.replace(dateTokenPattern, " ")
+    .replace(/\b\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}(?::\d{2})?(?:Z|[+-]\d{2}:?\d{2})?)?\b/gi, " ")
+    .replace(/\b(?:noon|midnight|\d{1,2}(?::\d{2})?\s*(?:a\.?m\.?|p\.?m\.?)|(?:[01]?\d|2[0-3]):[0-5]\d)\b/gi, " ")
+    .replace(/\b(?:sun(?:day)?|mon(?:day)?|tue(?:s(?:day)?)?|wed(?:nesday)?|thu(?:rs(?:day)?)?|fri(?:day)?|sat(?:urday)?|start(?:s)?|end(?:s)?|from|to|through|until|at|all\s+day)\b/gi, " ")
+    .replace(/[\s,.:;|\-–—]+/g, "");
+  return !remainder && /\d|noon|midnight|all\s+day/i.test(value);
+};
+const noteCandidates = (value: string, confidence: ExtractionConfidence): ExtractedFieldAlternative[] => {
+  const note = value.split(/\r?\n/).map((line) => plainText(line)).filter((line) => line && !isDateTimeOnly(line)).join(" ").replace(/\s+/g, " ").trim().slice(0, 500);
+  const letters = (note.match(/[A-Za-z]/g) || []).length;
+  if (note.length < 12 || letters < 8 || clearlyNonEventLine(note)) return [];
+  return [{ value: note, confidence }];
+};
 const looksLikeLocation = (value: string) => {
   const line = value.trim();
   if (!line || /^https?:\/\//i.test(line)) return Boolean(line);
@@ -233,14 +286,21 @@ const looksLikeLocation = (value: string) => {
   const uppercasePlace = /^[A-Z0-9][A-Z0-9\s,.'&()\-]+$/.test(line) && (line.includes(",") || /\b(?:room|building|center|centre|field|stadium|arena|hall|park|theater|theatre|gc)\b/i.test(line));
   return cityState || addressWithState || streetAddress || uppercasePlace || /\b(?:room|building|center|centre|field|stadium|arena|hall|park|theater|theatre)\b/i.test(line);
 };
-const normalizeCandidateText = (value: string) => value.replace(/^[|,:;•\-–—]+\s*/, "").replace(/[\s|,:;•\-–—]+$/, "").replace(/\s+/g, " ").trim();
+const normalizeCandidateText = (value: string) => value.replace(/^[|,:;•·‣▪\-‐‑‒–—―−]+\s*/, "").replace(/[\s|,:;•·‣▪\-‐‑‒–—―−]+$/, "").replace(/\s+/g, " ").trim();
 const titleFromScheduleLine = (line: string) => normalizeCandidateText(line
-  .replace(/\b\d{1,2}(?::\d{2})?\s*(?:-|–|—|to)\s*\d{1,2}(?::\d{2})?\s*(?:A\.?M\.?|P\.?M\.?)\b/gi, " ")
+  .replace(/\b\d{1,2}(?::\d{2})?\s*(?:[-‐‑‒–—―−]|to)\s*\d{1,2}(?::\d{2})?\s*(?:A\.?M\.?|P\.?M\.?)\b/gi, " ")
   .replace(/\b\d{1,2}(?::\d{2})?\s*(?:A\.?M\.?|P\.?M\.?)\b/gi, " ")
   .replace(/\b(?:all\s*day)\b/gi, " ")
   .replace(/\b(?:at|from)\s*$/i, " ")
+  .replace(/\b(?:from|starting at)\s+\$[\d,.]+\+?(?:\s*(?:and up|each))?/gi, " ")
+  .replace(/\b(?:hot\s*)?event\s*#*\b|\blimited seats?(?: available)?\b|\btickets? available\b|\b(?:get|buy|find) tickets?\b|\bsold out\b/gi, " ")
   .replace(/\s+[.]+\s*$/, ""));
 const plausibleScheduleTitle = (value: string) => Boolean(value && !boilerplateLine.test(value) && !dayLabelPattern.test(value) && !dateTimeFragmentPattern.test(value) && !clearlyNonEventLine(value) && !looksLikeLocation(value));
+const titleHasSubstantiveSignal = (value: string) => {
+  if (!plausibleScheduleTitle(value)) return false;
+  const words = value.toLowerCase().match(/[a-z0-9]+/g)?.filter((word) => word.length > 1 && !new Set(["the", "and", "for", "from", "with", "at", "in", "on", "of", "vs", "versus"]).has(word)) || [];
+  return words.length >= 2 || (words.length === 1 && words[0].length >= 7);
+};
 const candidateFromScheduleLine = (line: string, date: string, locationRaw: string, sourceUrl: string, index: number, confidence: "medium" | "low" = "medium", titleAlternatives: string[] = []): ExtractedEvent | null => {
   const times = timeMatches(line);
   const allDay = /\ball\s*day\b/i.test(line);
@@ -249,20 +309,22 @@ const candidateFromScheduleLine = (line: string, date: string, locationRaw: stri
   const inferredLocation = locationFromText(locationRaw, sourceUrl);
   const location = inferredLocation.location || locationRaw;
   const titleChoices = Array.from(new Set(titleAlternatives.map(titleFromScheduleLine).filter((candidate) => plausibleScheduleTitle(candidate) && identityText(candidate) !== identityText(title))));
+  const resolvedConfidence: "medium" | "low" = confidence === "medium" && titleHasSubstantiveSignal(title) ? "medium" : "low";
   return {
     id: `grouped-${Date.now()}-${index}`,
     title,
     date,
-    endDate: date,
+    endDate: !allDay && times.length && ((times[1] && times[1] < times[0]) || (!times[1] && times[0].startsWith("23:"))) ? addCalendarDays(date, 1) : date,
     startTime: allDay || !times.length ? "09:00" : times[0],
     endTime: allDay || !times.length ? "10:00" : times[1] || defaultEndTime(times[0]),
     allDay: allDay || !times.length,
+    endTimeInferred: !allDay && times.length === 1,
     location,
     locationType: inferredLocation.locationType || (location ? "physical" : undefined),
     locationUrl: inferredLocation.locationUrl,
     notes: "",
     color: "blue",
-    confidence,
+    confidence: resolvedConfidence,
     evidence: "Date-grouped schedule text",
     sourceUrl,
     ...(titleChoices.length ? { fieldAlternatives: { title: titleChoices.map((value) => ({ value, confidence })) } } : {}),
@@ -274,25 +336,37 @@ const addExtractionDays = (date: string, amount: number) => {
   return `${value.getFullYear()}-${String(value.getMonth() + 1).padStart(2, "0")}-${String(value.getDate()).padStart(2, "0")}`;
 };
 
-const eventFromStructuredData = (record: UnknownRecord, sourceUrl: string, index: number): ExtractedEvent | null => {
+const eventFromStructuredData = (record: UnknownRecord, sourceUrl: string, index: number, timeZone?: string): ExtractedEvent | null => {
   const title = asText(record.name ?? record.headline);
   const start = asText(record.startDate ?? record.startTime);
   if (!title || !start) return null;
-  const parsedStart = dateParts(start);
-  if (!parsedStart) return null;
   const endRaw = asText(record.endDate ?? record.endTime);
-  const parsedEnd = dateParts(endRaw) ?? parsedStart;
-  const startTime = parsedStart.allDay ? "09:00" : start.slice(11, 16) || parsedStart.time;
-  const endTime = parsedStart.allDay ? "10:00" : (endRaw.slice(11, 16) || parsedEnd.time || defaultEndTime(startTime));
+  const zoneOptions = timeZoneOptions(start, endRaw, timeZone);
+  const parsedValue = (value: string) => {
+    const validated = dateParts(value);
+    if (!validated) return null;
+    return zoneOptions ? isoInTimeZone(value, timeZone) : validated;
+  };
+  const parsedStart = parsedValue(start);
+  if (!parsedStart) return null;
+  const parsedEnd = endRaw ? parsedValue(endRaw) : null;
+  if (endRaw && !parsedEnd) return null;
+  const startTime = parsedStart.allDay ? "09:00" : parsedStart.time;
+  const estimated = estimatedEnd(parsedStart.date, startTime);
+  const endTime = parsedStart.allDay ? "10:00" : (parsedEnd?.allDay ? defaultEndTime(startTime) : parsedEnd?.time || zoneOptions?.local.endTime || estimated.endTime);
+  const rawStatus = asText(record.eventStatus) || (record.eventStatus && typeof record.eventStatus === "object" ? asText((record.eventStatus as UnknownRecord)["@id"]) : "");
   const location = locationDetails(record.location);
   return {
     id: `source-${Date.now()}-${index}`,
     title,
     date: parsedStart.date,
-    endDate: parsedEnd.date,
+    endDate: parsedEnd?.date || (parsedStart.allDay ? parsedStart.date : zoneOptions?.local.endDate || estimated.endDate),
     startTime,
     endTime,
     allDay: parsedStart.allDay,
+    endTimeInferred: !parsedStart.allDay && (!parsedEnd || parsedEnd.allDay),
+    ...(zoneOptions ? { timeZoneOptions: zoneOptions, timeZoneChoice: "local" as const } : {}),
+    status: /eventcancelled$/i.test(rawStatus) ? "cancelled" : /eventpostponed$/i.test(rawStatus) ? "postponed" : /eventrescheduled$/i.test(rawStatus) ? "rescheduled" : undefined,
     location: location.label,
     locationType: location.type,
     locationUrl: location.url,
@@ -301,17 +375,9 @@ const eventFromStructuredData = (record: UnknownRecord, sourceUrl: string, index
     confidence: "high",
     evidence: "Schema.org event data",
     sourceUrl,
+    eventPageUrl: eventPageUrl(asText(record.url), sourceUrl),
+    explicitFields: ["title", "date", ...(endRaw ? ["endDate" as const] : []), ...(!parsedStart.allDay ? ["startTime" as const] : []), ...(parsedEnd && !parsedEnd.allDay ? ["endTime" as const] : []), ...(record.location ? ["location" as const] : []), ...(location.url ? ["locationUrl" as const] : []), ...(record.description ? ["notes" as const] : [])],
   };
-};
-
-const uniqueEvents = (events: ExtractedEvent[]) => {
-  const seen = new Set<string>();
-  return events.filter((event) => {
-    const key = `${event.title.toLowerCase()}|${event.date}|${event.endDate}|${event.startTime}|${event.endTime}|${event.allDay ? "all-day" : "timed"}|${event.location.toLowerCase()}|${event.locationUrl || ""}`;
-    if (seen.has(key)) return false;
-    seen.add(key);
-    return true;
-  });
 };
 
 const identityText = (value: string) => value.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
@@ -387,6 +453,9 @@ const mergeCandidateDetails = (preferred: ExtractedEvent, other: ExtractedEvent)
   });
 
   if (!merged.locationType && secondary.locationType) merged.locationType = secondary.locationType;
+  if (!merged.status && secondary.status) merged.status = secondary.status;
+  if (!merged.timeZoneOptions && secondary.timeZoneOptions && merged.date === secondary.date && merged.startTime === secondary.startTime && merged.endDate === secondary.endDate && merged.endTime === secondary.endTime) { merged.timeZoneOptions = secondary.timeZoneOptions; merged.timeZoneChoice = secondary.timeZoneChoice; }
+  if (!merged.eventPageUrl && secondary.eventPageUrl) merged.eventPageUrl = secondary.eventPageUrl;
   if (confidenceRank(secondary.confidence) > confidenceRank(merged.confidence)) merged.confidence = secondary.confidence;
   return merged;
 };
@@ -450,6 +519,7 @@ const isCandidateSubsumed = (lessDetailed: ExtractedEvent, moreDetailed: Extract
 // placeholder and marks the candidate all-day. If another pass found the same event
 // with a real clock time, the timed interpretation is the more informative one.
 const reconcileCandidates = (events: ExtractedEvent[]) => {
+  if (events.length > maxScanCandidates) throw new ScanLimitError("This source contains too many possible events to scan safely. Try a smaller section.");
   const kept: ExtractedEvent[] = [];
   for (const event of events) {
     const duplicateIndex = kept.findIndex((other) => isCandidateSubsumed(other, event) || isCandidateSubsumed(event, other) || isSafeCrossPassDuplicate(other, event));
@@ -483,11 +553,15 @@ const markAlternatives = (events: ExtractedEvent[]) => {
   });
   let groupIndex = 0;
   const groupIds = new Map<string, string>();
-  groups.forEach((group, key) => { if (group.length > 1) groupIds.set(key, `alternatives-${groupIndex++}`); });
+  groups.forEach((group, key) => {
+    const differentPasses = new Set(group.map((event) => event.evidence)).size > 1;
+    const compatibleLocations = group.every((event, index) => group.slice(index + 1).every((other) => locationsAreCompatible(event, other)));
+    if (group.length > 1 && differentPasses && compatibleLocations) groupIds.set(key, `alternatives-${groupIndex++}`);
+  });
   return events.map((event) => {
     const key = `${event.title.toLowerCase()}|${event.date}|${event.startTime}`;
     const group = groups.get(key) || [];
-    if (group.length < 2) return event;
+    if (group.length < 2 || !groupIds.has(key)) return event;
     return {
       ...event,
       candidateGroupId: groupIds.get(key),
@@ -523,7 +597,44 @@ const cleanOcrLine = (value: string) => normalizeCandidateText(value
 
 const usableOcrTitle = (value: string) => {
   const line = cleanOcrLine(value);
-  return Boolean(line && line.length >= 3 && !ocrNoise.test(line) && !boilerplateLine.test(line) && !dayLabelPattern.test(line) && !ocrDayOnly.test(line) && !looksLikeLocation(line) && !timeMatches(line).length && !ocrDatePrefix.test(line));
+  return Boolean(line && line.length >= 3 && plausibleScheduleTitle(line) && !ocrNoise.test(line) && !ocrDayOnly.test(line) && !timeMatches(line).length && !ocrDatePrefix.test(line));
+};
+
+// Rows reconstructed from OCR coordinates use separators, which remain
+// editable text. Only rows with their own title and numeric date qualify.
+const extractOcrTableRows = (text: string, sourceUrl: string): ExtractedEvent[] => {
+  const events = limitedCandidates<ExtractedEvent>();
+  for (const [index, line] of text.split(/\r?\n/).entries()) {
+    const parts = line.split(/\s*\|\s*/);
+    if (parts.length !== 3 || !/^\d{1,2}[/.\-]\d{1,2}[/.\-]\d{2,4}$/.test(parts[1].trim())) continue;
+    const title = cleanOcrLine(parts[0]);
+    if (!usableOcrTitle(title)) continue;
+    const date = dateParts(parts[1])?.date;
+    if (!date) continue;
+    const clock = parts[2].match(/\b(?:noon|midnight|\d{1,2}(?::\d{2})?\s*(?:A\.?M\.?|P\.?M\.?)|(?:[01]?\d|2[0-3]):[0-5]\d)\b/i);
+    const status = parts[2].match(/\b(?:cancelled|canceled|cancellation|postponed|postponement|rescheduled)\b/i);
+    if (!clock && !status) continue;
+    const startTime = clock ? timeParts(clock[0]) : "09:00";
+    const after = parts[2].slice((clock?.index ?? status?.index ?? 0) + (clock?.[0].length ?? status?.[0].length ?? 0)).trim();
+    const location = after.replace(/\b(?:cancelled|canceled|cancellation|postponed|postponement|rescheduled)\b/i, "").replace(/^[\s|,;•·‣▪\-‐‑‒–—―−]+/, "").trim().slice(0, 160);
+    const notes = status ? [{ value: status[0], confidence: "medium" as const }] : [];
+    events.push({ id: `ocr-table-${Date.now()}-${index}`, title, date, endDate: clock && startTime.startsWith("23:") ? addCalendarDays(date, 1) : date, startTime, endTime: clock ? defaultEndTime(startTime) : "10:00", allDay: !clock, endTimeInferred: Boolean(clock), status: status ? (/^cancel/i.test(status[0]) ? "cancelled" : /^postpon/i.test(status[0]) ? "postponed" : "rescheduled") : undefined, location, locationType: location ? "physical" : undefined, notes: "", color: "blue", confidence: titleHasSubstantiveSignal(title) ? "medium" : "low", evidence: "OCR aligned table row", sourceUrl, ...(notes.length ? { fieldDefaults: { notes: "" }, fieldAlternatives: { notes } } : {}) });
+  }
+  // Repeated labels may expose an OCR truncation. Offer the fuller reading as
+  // a choice only; distinct meetings can have similar names, so never replace.
+  for (const event of events) {
+    const shortWords = identityText(event.title).split(" ");
+    if (shortWords.length < 2 || shortWords.some((word) => word.length < 4)) continue;
+    const alternatives = [...new Set(events.map((other) => other.title))].filter((title) => {
+      const words = identityText(title).split(" ");
+      return words.length === shortWords.length && words.some((word, index) => word.length > shortWords[index].length) && words.every((word, index) => word.startsWith(shortWords[index]));
+    });
+    if (alternatives.length) {
+      event.fieldDefaults = { ...event.fieldDefaults, title: event.title };
+      event.fieldAlternatives = { ...event.fieldAlternatives, title: alternatives.map((value) => ({ value, confidence: "low" })) };
+    }
+  }
+  return events;
 };
 
 // Build events from repeated, date-led OCR rows. Unlike general prose, a
@@ -532,7 +643,7 @@ const usableOcrTitle = (value: string) => {
 const extractOcrScheduleBlocks = (rawText: string, sourceUrl: string) => {
   const lines = normalizeOcrScheduleText(rawText).split(/\n+/).map(cleanOcrLine).filter(Boolean);
   const datedLines = lines.map((line, index) => ({ line, index, match: line.match(ocrDatePrefix) })).filter((item): item is { line: string; index: number; match: RegExpMatchArray } => Boolean(item.match));
-  const results: ExtractedEvent[] = [];
+  const results = limitedCandidates<ExtractedEvent>();
   datedLines.forEach(({ line, index, match }, eventIndex) => {
     const parsed = dateParts(match[0]);
     if (!parsed) return;
@@ -567,26 +678,29 @@ const extractOcrScheduleBlocks = (rawText: string, sourceUrl: string) => {
       .join(" ")
       .slice(0, 360);
     const titleAlternatives = [afterDate, previous].filter((candidate) => candidate !== title && usableOcrTitle(candidate));
+    const notesAlternatives = noteCandidates(notes, "low");
     const fieldAlternatives: ExtractedEvent["fieldAlternatives"] = {
       ...(titleAlternatives.length ? { title: Array.from(new Set(titleAlternatives)).map((value) => ({ value, confidence: "low" as const })) } : {}),
       ...(locationChoices.length > 1 ? { location: locationChoices.slice(1).map((value) => ({ value, confidence: "low" as const })) } : {}),
+      ...(notesAlternatives.length ? { notes: notesAlternatives } : {}),
     };
     results.push({
       id: `ocr-block-${Date.now()}-${eventIndex}`,
       title,
       date: parsed.date,
-      endDate: parsed.date,
+      endDate: times[0] && ((times[1] && times[1] < times[0]) || (!times[1] && times[0].startsWith("23:"))) ? addCalendarDays(parsed.date, 1) : parsed.date,
       startTime: times[0] || "09:00",
       endTime: times[1] || (times[0] ? defaultEndTime(times[0]) : "10:00"),
       allDay: !times.length,
+      endTimeInferred: times.length === 1,
       location: location.location || locationRaw,
       locationType: location.locationType || (locationRaw ? "physical" : undefined),
       locationUrl: location.locationUrl,
-      notes,
+      notes: "",
       color: "blue",
       // A clear title/date/time trio is already reviewable and useful. Missing
       // venue information should not hide an otherwise solid OCR candidate.
-      confidence: times.length ? "medium" : "low",
+      confidence: times.length && titleHasSubstantiveSignal(title) ? "medium" : "low",
       evidence: "OCR date-grouped event block",
       sourceUrl,
       ...(Object.keys(fieldAlternatives).length ? { fieldAlternatives } : {}),
@@ -603,7 +717,7 @@ const extractOcrWeekdayRows = (rawText: string, sourceUrl: string) => {
   const anchors = lines.map((line, index) => ({ index, date: dateParts(line.match(ocrDatePrefix)?.[0] || "")?.date || "" })).filter((anchor) => Boolean(anchor.date));
   const weekdayPattern = /\b(Sunday|Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sun|Mon|Tue|Tues|Wed|Thu|Thur|Thurs|Fri|Sat)\b/i;
   const weekdayNumbers: Record<string, number> = { sun: 0, mon: 1, tue: 2, wed: 3, thu: 4, fri: 5, sat: 6 };
-  const results: ExtractedEvent[] = [];
+  const results = limitedCandidates<ExtractedEvent>();
   lines.forEach((title, index) => {
     if (!usableOcrTitle(title) || ocrDatePrefix.test(title)) return;
     const detail = lines[index + 1] || "";
@@ -622,7 +736,7 @@ const extractOcrWeekdayRows = (rawText: string, sourceUrl: string) => {
       .replace(weekdayPattern, " ")
       .replace(/\b(?:noon|midnight)\b|\b\d{1,2}(?::\d{2})?\s*(?:A\.?M\.?|P\.?M\.?)\b/gi, " "));
     const location = locationFromText(locationRaw, sourceUrl);
-    results.push({ id: `ocr-weekday-${Date.now()}-${index}`, title, date: inferredDate, endDate: inferredDate, startTime: times[0], endTime: times[1] || defaultEndTime(times[0]), allDay: false, location: location.location || locationRaw, locationType: location.locationType || (locationRaw ? "physical" : undefined), locationUrl: location.locationUrl, notes: "", color: "blue", confidence: "medium", evidence: "OCR weekday schedule row", sourceUrl });
+    results.push({ id: `ocr-weekday-${Date.now()}-${index}`, title, date: inferredDate, endDate: (times[1] && times[1] < times[0]) || (!times[1] && times[0].startsWith("23:")) ? addCalendarDays(inferredDate, 1) : inferredDate, startTime: times[0], endTime: times[1] || defaultEndTime(times[0]), endTimeInferred: !times[1], allDay: false, location: location.location || locationRaw, locationType: location.locationType || (locationRaw ? "physical" : undefined), locationUrl: location.locationUrl, notes: "", color: "blue", confidence: titleHasSubstantiveSignal(title) ? "medium" : "low", evidence: "OCR weekday schedule row", sourceUrl });
   });
   return results;
 };
@@ -654,32 +768,28 @@ const mergeDateGroupedEvents = (events: ExtractedEvent[]) => {
   return merged;
 };
 
-export function extractEventsFromHtml(html: string, sourceUrl: string): ExtractedEvent[] {
-  const found: ExtractedEvent[] = [];
+export function extractEventsFromHtml(html: string, sourceUrl: string, timeZone?: string): ExtractedEvent[] {
+  const found = limitedCandidates<ExtractedEvent>();
 
   // Pass 1: structured JSON-LD supplied by the site author.
   const scripts = html.match(/<script[^>]+type=["']application\/ld\+json["'][^>]*>[\s\S]*?<\/script>/gi) || [];
   scripts.forEach((script, index) => {
     const json = script.replace(/^.*?>/, "").replace(/<\/script>\s*$/i, "").trim();
     try {
-      const parsed = JSON.parse(decodeHtmlEntities(json));
+      let parsed: unknown;
+      try { parsed = JSON.parse(json); } catch { parsed = JSON.parse(decodeHtmlEntities(json)); }
       findEventObjects(parsed).forEach((record, eventIndex) => {
-        const event = eventFromStructuredData(record, sourceUrl, index * 100 + eventIndex);
+        const event = eventFromStructuredData(record, sourceUrl, index * 100 + eventIndex, timeZone);
         if (event) found.push(event);
       });
-    } catch {
+    } catch (error) {
+      if (error instanceof ScanLimitError) throw error;
       // Ignore malformed JSON-LD and continue with lower-confidence passes.
     }
   });
 
   const text = cleanVisibleText(html);
   const pageTitle = documentTitle(html);
-  // A candidate that only has the document title is a fallback, not an
-  // independently identified event. If the page already provides structured
-  // events, leave those fallbacks available for review but do not prioritize
-  // them over the author-supplied records.
-  const hasStructuredEvents = found.some(isStructuredCandidate);
-
   // Pass 2: preserve meaningful HTML blocks before flattening the page into
   // plain text. Event pages often visually group a date heading with cards,
   // list rows, or table rows. The fetched HTML cannot tell us CSS pixel
@@ -688,36 +798,78 @@ export function extractEventsFromHtml(html: string, sourceUrl: string): Extracte
   const $ = load(html);
   $("script, style, template, nav, footer, header").remove();
   let blockIndex = 0;
-  const eventBlocks = $("article, li, tr, [data-event], [itemtype*='Event'], [class], [id]").toArray().filter((element) => {
+  const hasTemporalCue = (value: string) => {
+    dateTokenPattern.lastIndex = 0;
+    return dateTokenPattern.test(value) || timeMatches(value).length > 0 || /\ball\s*day\b/i.test(value);
+  };
+  const isEventBlock = (element: Element) => {
     const tag = element.tagName.toLowerCase();
     const descriptor = `${$(element).attr("class") || ""} ${$(element).attr("id") || ""}`;
-    return tag === "article" || tag === "li" || tag === "tr" || /(?:^|[-_\s])(event|calendar|schedule|program|listing)(?:$|[-_\s])/i.test(descriptor);
+    const markedEvent = $(element).is("[data-event], [itemtype*='Event']") || /(?:^|[-_\s])(event|calendar|schedule|program|listing)(?:$|[-_\s])/i.test(descriptor);
+    const text = plainText($(element).text());
+    // Generic list and table rows occur throughout navigation, pricing, and
+    // page chrome. They need their own date/time clue before becoming an
+    // event candidate; explicitly marked event containers may still supply a
+    // date from a nearby heading.
+    return tag === "li" || tag === "tr" ? hasTemporalCue(text) : tag === "article" || markedEvent;
+  };
+  const eventBlocks = $("article, li, tr, [data-event], [itemtype*='Event'], [class], [id]").toArray().filter((element) => {
+    if (!isEventBlock(element)) return false;
+    const nestedEventBlocks = $(element).find("article, li, tr, [data-event], [itemtype*='Event'], [class], [id]").toArray().filter(isEventBlock);
+    // A calendar/list wrapper can contain a whole page of valid child cards.
+    // Parsing both creates blended parent candidates and duplicates, so leave
+    // multi-card wrappers to their leaf cards.
+    return nestedEventBlocks.length < 2;
   });
   for (const element of eventBlocks) {
     const block = $(element).clone();
     block.find("script, style, template, nav, footer, header").remove();
     block.find("br").replaceWith("\n");
     block.find("p, div, li, td, th, time, h1, h2, h3, h4, h5, h6").each((_, child) => { $(child).before("\n").after("\n"); });
-    const lines = decodeHtmlEntities(block.text()).split(/\n+/).map((line) => normalizeCandidateText(line)).filter(Boolean).slice(0, 18);
+    const rawLines = decodeHtmlEntities(block.text()).split(/\n+/).map((line) => line.trim()).filter(Boolean).slice(0, 18);
+    const lines = rawLines.map((line) => normalizeCandidateText(line));
     const blockText = lines.join(" ");
     if (blockText.length < 8 || blockText.length > 900 || clearlyNonEventLine(blockText)) continue;
 
-    const contextTexts = [blockText, ...$(element).prevAll().slice(0, 4).toArray().map((sibling) => plainText($(sibling).text())), ...$(element).parent().prevAll().slice(0, 3).toArray().map((sibling) => plainText($(sibling).text()))];
+    // Only inherit a date from a nearby heading, never from another event card.
+    const headingContext = (sibling: Element) => {
+      const text = plainText($(sibling).text());
+      dateTokenPattern.lastIndex = 0;
+      return text.length <= 100 && (dateHeadingPattern.test(text) || (/^h[1-6]$/i.test(sibling.tagName) && dateTokenPattern.test(text))) ? text : "";
+    };
+    const contextTexts = [rawLines.join(" "), ...$(element).prevAll().slice(0, 4).toArray().map(headingContext), ...$(element).parent().prevAll().slice(0, 3).toArray().map(headingContext)].filter(Boolean);
+    const timeNodes = block.find("time[datetime]").toArray();
+    const machineValues = timeNodes.map((time) => $(time).attr("datetime") || "");
+    // A timestamp is tied to this block, but an unrelated nearby clock time
+    // must not be assumed to be its end. Convert only an unambiguous pair.
+    const singleHeading = block.find("h1, h2, h3, h4, h5, h6").length === 1;
+    const markedPair = timeNodes.length === 2 && /(?:^|\s)startDate(?:\s|$)/i.test($(timeNodes[0]).attr("itemprop") || "") && /(?:^|\s)endDate(?:\s|$)/i.test($(timeNodes[1]).attr("itemprop") || "");
+    const zoneOptions = singleHeading && ((machineValues.length === 1 && timeMatches(blockText).length <= 1) || markedPair) ? timeZoneOptions(machineValues[0] || "", machineValues[1] || "", timeZone) : undefined;
+    const machineTimes = machineValues.map((value) => (zoneOptions ? isoInTimeZone(value, timeZone) : null) || dateParts(value)).filter((value): value is NonNullable<typeof value> => Boolean(value));
     const dateContexts = contextTexts.flatMap((value) => {
       dateTokenPattern.lastIndex = 0;
-      const token = value.match(dateTokenPattern)?.[0];
+      const matches = Array.from(value.matchAll(dateTokenPattern));
+      const token = matches[0]?.[0];
       const standardDate = token ? dateParts(token) : null;
-      if (standardDate) return [{ date: standardDate.date, endDate: standardDate.date, source: token! }];
+      if (standardDate) {
+        const second = matches[1];
+        const gap = second && second.index !== undefined && matches[0].index !== undefined ? value.slice(matches[0].index + token!.length, second.index) : "";
+        const connector = gap.replace(/\b(?:noon|midnight|\d{1,2}(?::\d{2})?\s*(?:a\.?m\.?|p\.?m\.?)|(?:[01]?\d|2[0-3]):[0-5]\d)\b/gi, " ").trim();
+        const rangeEnd = second && /^(?:[-‐‑‒–—―−]|to|through|until)$/i.test(connector) ? dateParts(second[0]) : null;
+        return [{ date: standardDate.date, endDate: rangeEnd && rangeEnd.date >= standardDate.date ? rangeEnd.date : standardDate.date, source: token! }];
+      }
       const flexibleDate = chronoDateRange(value);
       return flexibleDate ? [flexibleDate] : [];
     });
-    const dateContext = dateContexts[0];
+    const machineStart = machineTimes[0];
+    const dateContext = machineStart ? { date: machineStart.date, endDate: machineTimes[1]?.date || (dateContexts[0]?.date === machineStart.date ? dateContexts[0].endDate : machineStart.date), source: $(block.find("time[datetime]").get(0)).text().trim() } : dateContexts[0];
     if (!dateContext) continue;
     const date = dateContext.date;
     const endDate = dateContext.endDate || date;
     const times = timeMatches(blockText);
-    const allDay = /\ball\s*day\b/i.test(blockText);
-    const title = lines.map((line) => normalizeCandidateText(line
+    const allDay = /\ball\s*day\b/i.test(blockText) || Boolean(machineStart?.allDay && !times.length);
+    const headingTitle = block.find("h1, h2, h3, h4, h5, h6").toArray().map((heading) => normalizeCandidateText($(heading).text())).find((value) => plausibleScheduleTitle(value) && !dateHeadingPattern.test(value));
+    const title = headingTitle || lines.map((line) => normalizeCandidateText(line
       .replace(dateContext.source, "")
       .replace(/\b\d{1,2}(?::\d{2})?\s*(?:-|–|—|to)\s*\d{1,2}(?::\d{2})?\s*(?:A\.?M\.?|P\.?M\.?)\b/gi, " ")
       .replace(/\b\d{1,2}(?::\d{2})?\s*(?:A\.?M\.?|P\.?M\.?|at)\b/gi, " ")
@@ -728,8 +880,23 @@ export function extractEventsFromHtml(html: string, sourceUrl: string): Extracte
     const location = locationFromText(blockText, sourceUrl);
     const descriptor = `${$(element).attr("class") || ""} ${$(element).attr("id") || ""}`;
     const semanticBlock = element.tagName.toLowerCase() === "article" || $(element).find("time").length > 0 || /(?:^|[-_\s])event(?:$|[-_\s])/i.test(descriptor);
-    const confidence: "medium" | "low" = (times.length || allDay || semanticBlock) ? "medium" : "low";
-    found.push({ id: `dom-block-${Date.now()}-${blockIndex++}`, title, date, endDate: endDate || date, startTime: allDay || !times.length ? "09:00" : times[0], endTime: allDay || !times.length ? "10:00" : times[1] || defaultEndTime(times[0]), allDay: allDay || !times.length, location: location.location || locationLine || "", locationType: location.locationType || (locationLine ? "physical" : undefined), locationUrl: location.locationUrl, notes: lines.filter((line) => line !== title && line !== locationLine && !line.includes(dateContext.source)).join(" ").slice(0, 360), color: "blue", confidence, evidence: "HTML event block", sourceUrl });
+    const explicitEventType = /(?:^|\s)https?:\/\/schema\.org\/(?:[A-Za-z]*Event)(?:\s|$)/i.test($(element).attr("itemtype") || "");
+    const confidence: ExtractionConfidence = explicitEventType && headingTitle && machineStart && titleHasSubstantiveSignal(title)
+      ? "high"
+      : (semanticBlock || Boolean(headingTitle && machineStart)) && (times.length || allDay || Boolean(machineStart && !machineStart.allDay)) && titleHasSubstantiveSignal(title) ? "medium" : "low";
+    const notesAlternatives = noteCandidates(lines.filter((line) => line !== title && line !== locationLine && (!dateContext.source || !line.includes(dateContext.source) || !isDateTimeOnly(line))).join("\n"), "low");
+    dateTokenPattern.lastIndex = 0;
+    const blockDates = Array.from(blockText.matchAll(dateTokenPattern));
+    const secondDateEnd = blockDates[1]?.index !== undefined ? blockDates[1].index + blockDates[1][0].length : -1;
+    const onlyEndTime = dateContext.endDate !== date && times.length === 1 && secondDateEnd >= 0 && timeMatches(blockText.slice(secondDateEnd)).length === 1;
+    const startTime = !machineStart?.allDay && machineStart ? machineStart.time : onlyEndTime ? "09:00" : times[0];
+    const endTime = machineTimes[1] && !machineTimes[1].allDay ? machineTimes[1].time : onlyEndTime ? times[0] : times[1];
+    const titleLinks = $(element).find('a[href]').toArray().filter((link) => identityText($(link).text()) === identityText(title));
+    const eventLink = titleLinks.length === 1 ? eventPageUrl($(titleLinks[0]).attr('href') || '', sourceUrl) : undefined;
+    const explicitTimeRange = /\b\d{1,2}(?::\d{2})?\s*(?:a\.?m\.?|p\.?m\.?)?\s*(?:[-‐‑‒–—―−]|to)\s*\d{1,2}(?::\d{2})?\s*(?:a\.?m\.?|p\.?m\.?)\b/i.test(blockText);
+    const overnight = !allDay && startTime && date === endDate && ((!endTime && startTime.startsWith("23:")) || (explicitTimeRange && endTime && endTime < startTime));
+    const choices = zoneOptions && !allDay && startTime === zoneOptions.local.startTime && (!endTime || endTime === zoneOptions.local.endTime) ? zoneOptions : undefined;
+    found.push({ id: `dom-block-${Date.now()}-${blockIndex++}`, title, date, endDate: choices ? choices.local.endDate : overnight ? addCalendarDays(date, 1) : endDate, startTime: allDay || !startTime ? "09:00" : startTime, endTime: allDay || !startTime ? "10:00" : endTime || choices?.local.endTime || defaultEndTime(startTime), allDay: allDay || !startTime, endTimeInferred: Boolean(!allDay && startTime && !endTime), ...(choices ? { timeZoneOptions: choices, timeZoneChoice: "local" as const } : {}), location: location.location || locationLine || "", locationType: location.locationType || (locationLine ? "physical" : undefined), locationUrl: location.locationUrl, eventPageUrl: eventLink, notes: "", color: "blue", confidence, evidence: "HTML event block", sourceUrl, ...(notesAlternatives.length ? { fieldAlternatives: { notes: notesAlternatives } } : {}) });
   }
 
   // Pass 3: HTML time elements. This catches pages that use semantic HTML but no JSON-LD.
@@ -740,14 +907,17 @@ export function extractEventsFromHtml(html: string, sourceUrl: string): Extracte
     const parsed = dateParts(datetime);
     if (!parsed) return;
     const nearbyText = decodeHtmlEntities(html.slice(Math.max(0, tagPosition - 900), tagPosition + tag.length + 900).replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim());
-    const title = nearbyText.match(/(?:event|title|name)\s*[:\-]\s*([^|.]{4,100})/i)?.[1]?.trim() || pageTitle;
+    const labeledTitle = nearbyText.match(/(?:event|title|name)\s*[:\-]\s*([^|.]{4,100})/i)?.[1]?.trim();
+    const title = labeledTitle || pageTitle;
     const times = timeMatches(nearbyText);
-    const startTime = parsed.allDay ? "09:00" : times[0] || parsed.time;
+    const startTime = parsed.allDay ? "09:00" : parsed.time;
     const location = locationFromText(nearbyText, sourceUrl);
     const tagText = plainText(tag);
     const noteStart = tagText ? nearbyText.indexOf(tagText) : -1;
     const notes = noteStart >= 0 ? sentenceAround(nearbyText, noteStart, noteStart + tagText.length) : "";
-    found.push({ id: `html-${Date.now()}-${index}`, title: title || "Imported event", date: parsed.date, endDate: parsed.date, startTime, endTime: parsed.allDay ? "10:00" : times[1] || defaultEndTime(startTime), allDay: parsed.allDay, ...location, notes, color: "green", confidence: hasStructuredEvents && identityText(title) === identityText(pageTitle) ? "low" : "medium", evidence: "HTML time element", sourceUrl });
+    const confidence: "medium" | "low" = labeledTitle && titleHasSubstantiveSignal(labeledTitle) ? "medium" : "low";
+    const notesAlternatives = noteCandidates(notes, "low");
+    found.push({ id: `html-${Date.now()}-${index}`, title: title || "Imported event", date: parsed.date, endDate: !parsed.allDay && !times[1] && startTime.startsWith("23:") ? addCalendarDays(parsed.date, 1) : parsed.date, startTime, endTime: parsed.allDay ? "10:00" : times[1] || defaultEndTime(startTime), endTimeInferred: !parsed.allDay && !times[1], allDay: parsed.allDay, ...location, notes: "", color: "green", confidence, evidence: "HTML time element", sourceUrl, ...(notesAlternatives.length ? { fieldAlternatives: { notes: notesAlternatives } } : {}) });
   });
 
   // Pass 3: explicit date/time text, including date ranges written as two adjacent date-time phrases.
@@ -761,7 +931,7 @@ export function extractEventsFromHtml(html: string, sourceUrl: string): Extracte
     const connector = next?.index === undefined ? "" : text.slice(match.index + match[0].length, next.index).trim();
     // Adjacent date-times in a listing are separate events unless language or
     // punctuation explicitly says they form one range.
-    const formsRange = Boolean(next && gap <= 100 && /^(?:-|–|—|to\b|through\b|until\b)/i.test(connector));
+    const formsRange = Boolean(next && gap <= 100 && /^(?:[-‐‑‒–—―−]|to\b|through\b|until\b)/i.test(connector));
     const nearbyEnd = formsRange && next?.index !== undefined ? next.index + next[0].length : match.index + 220;
     const nearby = text.slice(match.index, Math.min(text.length, nearbyEnd));
     const times = timeMatches(nearby);
@@ -769,18 +939,22 @@ export function extractEventsFromHtml(html: string, sourceUrl: string): Extracte
     const endTime = times[1] && (formsRange || !next) ? times[1] : defaultEndTime(times[0] || parsedStart.time);
     const location = locationFromText(nearby, sourceUrl);
     const noteEnd = formsRange && next?.index !== undefined ? next.index + next[0].length : match.index + match[0].length;
-    found.push({ id: `text-${Date.now()}-${index}`, title: pageTitle, date: parsedStart.date, endDate: parsedEnd?.date || parsedStart.date, startTime: times[0] || parsedStart.time, endTime, allDay: false, ...location, notes: sentenceAround(text, match.index, noteEnd), color: "green", confidence: hasStructuredEvents ? "low" : "medium", evidence: "Explicit date and time text", sourceUrl });
+    const notesAlternatives = noteCandidates(sentenceAround(text, match.index, noteEnd), "low");
+    const hasEnd = Boolean(times[1] && (formsRange || !next));
+    const finalEndDate = !formsRange && !hasEnd && (times[0] || parsedStart.time).startsWith("23:") ? addCalendarDays(parsedStart.date, 1) : parsedEnd?.date || parsedStart.date;
+    found.push({ id: `text-${Date.now()}-${index}`, title: pageTitle, date: parsedStart.date, endDate: finalEndDate, startTime: times[0] || parsedStart.time, endTime, endTimeInferred: !hasEnd, allDay: false, ...location, notes: "", color: "green", confidence: "low", evidence: "Explicit date and time text", sourceUrl, ...(notesAlternatives.length ? { fieldAlternatives: { notes: notesAlternatives } } : {}) });
   });
 
   // Pass 3b: compact all-day ranges such as “Nov 16–20, 2026”.
-  const compactRangePattern = /\b(January|February|March|April|May|June|July|August|September|October|November|December|Jan\.?|Feb\.?|Mar\.?|Apr\.?|Jun\.?|Jul\.?|Aug\.?|Sep\.?|Sept\.?|Oct\.?|Nov\.?|Dec\.?)\s+(\d{1,2})\s*(?:-|–|—|to)\s*(\d{1,2})(?:,?\s*)(\d{4})\b/gi;
+  const compactRangePattern = /\b(January|February|March|April|May|June|July|August|September|October|November|December|Jan\.?|Feb\.?|Mar\.?|Apr\.?|Jun\.?|Jul\.?|Aug\.?|Sep\.?|Sept\.?|Oct\.?|Nov\.?|Dec\.?)\s+(\d{1,2})\s*(?:[-‐‑‒–—―−]|to)\s*(\d{1,2})(?:,?\s*)(\d{4})\b/gi;
   let rangeMatch: RegExpExecArray | null;
   let rangeIndex = 0;
   while ((rangeMatch = compactRangePattern.exec(text))) {
     const start = dateParts(`${rangeMatch[1]} ${rangeMatch[2]}, ${rangeMatch[4]}`);
     const end = dateParts(`${rangeMatch[1]} ${rangeMatch[3]}, ${rangeMatch[4]}`);
     if (!start || !end) continue;
-    found.push({ id: `range-${Date.now()}-${rangeIndex++}`, title: documentTitle(html), date: start.date, endDate: end.date, startTime: "09:00", endTime: "10:00", allDay: true, location: "", notes: sentenceAround(text, rangeMatch.index, rangeMatch.index + rangeMatch[0].length), color: "green", confidence: "medium", evidence: "Explicit date range text", sourceUrl });
+    const notesAlternatives = noteCandidates(sentenceAround(text, rangeMatch.index, rangeMatch.index + rangeMatch[0].length), "low");
+    found.push({ id: `range-${Date.now()}-${rangeIndex++}`, title: documentTitle(html), date: start.date, endDate: end.date, startTime: "09:00", endTime: "10:00", allDay: true, location: "", notes: "", color: "green", confidence: "low", evidence: "Explicit date range text", sourceUrl, ...(notesAlternatives.length ? { fieldAlternatives: { notes: notesAlternatives } } : {}) });
   }
 
   // Pass 4: date-context schedules. A date can be its own line, share a line with an
@@ -790,7 +964,7 @@ export function extractEventsFromHtml(html: string, sourceUrl: string): Extracte
   let activeDate = "";
   let groupedIndex = 0;
   const addGroupedCandidate = (line: string, date: string, locationRaw = "", confidence: "medium" | "low" = "medium", titleAlternatives: string[] = []) => {
-    const clauses = line.split(/\s*(?:;|\||•)\s*/).map(normalizeCandidateText).filter(Boolean);
+    const clauses = line.split(/\s*(?:;|\||•|·|‣|▪)\s*/).map(normalizeCandidateText).filter(Boolean);
     const hasMultipleTimedClauses = clauses.length > 1 && clauses.filter((clause) => timeMatches(clause).length || /\ball\s*day\b/i.test(clause)).length > 1;
     for (const clause of hasMultipleTimedClauses ? clauses : [line]) {
       const candidate = candidateFromScheduleLine(normalizeCandidateText(clause), date, locationRaw, sourceUrl, groupedIndex++, confidence, titleAlternatives);
@@ -851,31 +1025,115 @@ export function extractEventsFromHtml(html: string, sourceUrl: string): Extracte
     const startTime = times[0];
     const sentence = sentenceAround(text, recurringMatch.index, recurringPattern.lastIndex);
     const location = locationFromText(sentence, sourceUrl);
-    found.push({ id: `recurring-${Date.now()}-${recurringIndex++}`, title: `${documentTitle(html)} schedule`, date: nextWeekday(weekday, startTime), endDate: nextWeekday(weekday, startTime), startTime, endTime: times[1] || defaultEndTime(startTime), allDay: false, ...location, notes: sentence, color: "yellow", confidence: "medium", evidence: "Recurring schedule sentence", sourceUrl, recurrenceRule: `FREQ=WEEKLY;BYDAY=${weekday.slice(0, 2).toUpperCase()}` });
+    const sourceTitle = documentTitle(html);
+    const notesAlternatives = noteCandidates(sentence, "medium");
+    found.push({ id: `recurring-${Date.now()}-${recurringIndex++}`, title: `${sourceTitle} schedule`, date: nextWeekday(weekday, startTime), endDate: nextWeekday(weekday, startTime), startTime, endTime: times[1] || defaultEndTime(startTime), allDay: false, ...location, notes: "", color: "yellow", confidence: titleHasSubstantiveSignal(sourceTitle) ? "medium" : "low", evidence: "Recurring schedule sentence", sourceUrl, recurrenceRule: `FREQ=WEEKLY;BYDAY=${weekday.slice(0, 2).toUpperCase()}`, ...(notesAlternatives.length ? { fieldAlternatives: { notes: notesAlternatives } } : {}) });
   }
 
-  const deduped = reconcileCandidates(uniqueEvents(found));
-  return markAlternatives(reconcileCandidates(mergeDateGroupedEvents(deduped))).slice(0, 100);
+  const deduped = reconcileCandidates(found);
+  const existing = markAlternatives(reconcileCandidates(mergeDateGroupedEvents(deduped)));
+
+  // A separate, cautious pass for repeated unmarked cards. Restrict each
+  // candidate to its own sibling and require the same heading/time structure
+  // across at least two cards. Repetition is supporting evidence, not proof.
+  const repeated = limitedCandidates<ExtractedEvent>();
+  $("main, section, div, ul, ol").each((_, parent) => {
+    const children = $(parent).children("div, article, li").toArray();
+    if (children.length < 2 || children.length > 100) return;
+    const cards = children.flatMap((child) => {
+      const card = $(child);
+      if (card.find("article, li, tr, nav, footer, header, script").length) return [];
+      const headings = card.find("h2, h3, h4, h5, h6").toArray();
+      const markedNames = card.find('[itemprop~="name"]').toArray();
+      const titleNode = headings.length === 1 ? headings[0] : headings.length === 0 && markedNames.length === 1 ? markedNames[0] : null;
+      if (!titleNode) return [];
+      const title = normalizeCandidateText($(titleNode).text());
+      if (!titleHasSubstantiveSignal(title) || title.length > 120) return [];
+      const textCard = card.clone();
+      textCard.find("*").each((_, element) => { $(element).before(" ").after(" "); });
+      const text = plainText(textCard.text());
+      if (text.length > 600 || clearlyNonEventLine(text)) return [];
+      const timeElements = card.find("time[datetime]").toArray();
+      if (timeElements.length > 1) return [];
+      const machineValue = timeElements.length ? $(timeElements[0]).attr("datetime") || "" : "";
+      const machine = /^\d{4}-\d{2}-\d{2}(?:T(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d)?(?:Z|[+-](?:[01]\d|2[0-3]):?[0-5]\d)?)?$/.test(machineValue) ? dateParts(machineValue) : null;
+      dateTokenPattern.lastIndex = 0;
+      const dates = Array.from(text.matchAll(dateTokenPattern));
+      const times = timeMatches(text);
+      if (!machine && (dates.length !== 1 || times.length > 1)) return [];
+      const parsed = machine || dateParts(dates[0][0]);
+      if (!parsed) return [];
+      const date = new Date(`${parsed.date}T00:00:00Z`);
+      if (!Number.isFinite(date.getTime()) || date.toISOString().slice(0, 10) !== parsed.date) return [];
+      if (machine?.allDay && times.length > 1) return [];
+      const allDay = machine ? machine.allDay && times.length === 0 : times.length === 0;
+      const startTime = allDay ? "09:00" : machine && !machine.allDay ? machine.time : times[0];
+      // Restrict location to explicit markup; an arbitrary nearby venue or
+      // promotional text should not be promoted to an event field.
+      const locations = card.find('address, [itemprop~="location"]').toArray().map((element) => normalizeCandidateText($(element).text())).filter(Boolean);
+      const location = locations.length === 1 && locations[0].length <= 160 && !clearlyNonEventLine(locations[0]) ? locations[0] : "";
+      const visibleTimes = machine && !machine.allDay && timeElements.length === 1 ? timeMatches($(timeElements[0]).text()) : [];
+      const alternateTime = visibleTimes.length === 1 && visibleTimes[0] !== startTime ? visibleTimes[0] : "";
+      const shape = `${titleNode.tagName.toLowerCase()}|${machine ? "datetime" : "text"}|${child.tagName.toLowerCase()}|${allDay ? "date" : "timed"}`;
+      const links = card.find('a[href]').toArray().filter((link) => identityText($(link).text()) === identityText(title));
+      const detailUrl = links.length === 1 ? eventPageUrl($(links[0]).attr('href') || '', sourceUrl) : undefined;
+      return [{ title, date: parsed.date, startTime, allDay, shape, location, alternateTime, detailUrl }];
+    });
+    const shapeCounts = new Map<string, number>();
+    cards.forEach((card) => shapeCounts.set(card.shape, (shapeCounts.get(card.shape) || 0) + 1));
+    cards.forEach((card) => {
+      if ((shapeCounts.get(card.shape) || 0) < 2) return;
+      const matches = (event: ExtractedEvent) => identityText(event.title) === identityText(card.title) && event.date === card.date && Boolean(event.allDay) === card.allDay && (card.allDay || event.startTime === card.startTime);
+      const matchingExisting = existing.filter(matches);
+      if (matchingExisting.length === 1) {
+        const match = matchingExisting[0];
+        if (!match.eventPageUrl && card.detailUrl) match.eventPageUrl = card.detailUrl;
+        match.supportingEvidence = Array.from(new Set([...(match.supportingEvidence || []), "Repeated HTML cards"]));
+        if (card.location && identityText(card.location) !== identityText(match.location)) {
+          match.fieldDefaults = { ...match.fieldDefaults, location: match.fieldDefaults?.location ?? match.location };
+          addFieldAlternative(match, "location", card.location, "low");
+        }
+        if (card.alternateTime) {
+          match.fieldDefaults = { ...match.fieldDefaults, startTime: match.fieldDefaults?.startTime ?? match.startTime };
+          addFieldAlternative(match, "startTime", card.alternateTime, "low");
+        }
+        return;
+      }
+      // Ambiguous matches must remain separate; never attach one card to an
+      // arbitrary event when multiple candidates have the same identity.
+      if (matchingExisting.length > 1 || repeated.some(matches)) return;
+      repeated.push({ id: `repeated-card-${Date.now()}-${repeated.length}`, title: card.title, date: card.date, endDate: !card.allDay && card.startTime.startsWith("23:") ? addCalendarDays(card.date, 1) : card.date, startTime: card.startTime, endTime: card.allDay ? "10:00" : defaultEndTime(card.startTime), endTimeInferred: !card.allDay, allDay: card.allDay, location: card.location, eventPageUrl: card.detailUrl, notes: "", color: "blue", confidence: "low", evidence: "Repeated HTML cards", sourceUrl, ...(card.alternateTime ? { fieldDefaults: { startTime: card.startTime }, fieldAlternatives: { startTime: [{ value: card.alternateTime, confidence: "low" }] } } : {}) });
+    });
+  });
+  return [...existing, ...repeated];
 }
 
 // Text imports intentionally enter the same pipeline as fetched page text. By
 // escaping it first, pasted angle brackets remain text instead of becoming HTML.
 export function extractEventsFromText(text: string, source: "text" | "image" = "text"): ExtractedEvent[] {
   const sourceUrl = source === "image" ? "pasted-image-text" : "pasted-text";
-  const safeText = escapeTextForHtml(text.replace(/\r\n?/g, "\n"));
+  const tableCandidates = source === "image" ? extractOcrTableRows(text, sourceUrl) : [];
+  // Don't feed reconstructed table rows back through the flat-text pass: it
+  // can combine a title and location into a second, misleading event.
+  const supplementalText = tableCandidates.length ? text.split(/\r?\n/).filter((line) => extractOcrTableRows(line, sourceUrl).length === 0).join("\n") : text;
+  const safeText = escapeTextForHtml(supplementalText.replace(/\r\n?/g, "\n"));
   const generalCandidates = extractEventsFromHtml(`<title>Pasted schedule</title>\n<main>${safeText}</main>`, sourceUrl);
   if (source !== "image") return generalCandidates;
 
-  const normalized = normalizeOcrScheduleText(text);
+  const normalized = normalizeOcrScheduleText(supplementalText);
   // Run the ordinary parser on the repaired text too: it catches useful
   // variants, while the row parser above anchors the primary OCR candidates.
-  const normalizedCandidates = normalized === text ? [] : extractEventsFromHtml(`<title>Pasted schedule</title>\n<main>${escapeTextForHtml(normalized)}</main>`, sourceUrl);
-  const ocrCandidates = [...extractOcrScheduleBlocks(text, sourceUrl), ...extractOcrWeekdayRows(text, sourceUrl)];
+  const normalizedCandidates = normalized === supplementalText ? [] : extractEventsFromHtml(`<title>Pasted schedule</title>\n<main>${escapeTextForHtml(normalized)}</main>`, sourceUrl);
+  const ocrCandidates = [...tableCandidates, ...extractOcrScheduleBlocks(supplementalText, sourceUrl), ...extractOcrWeekdayRows(supplementalText, sourceUrl)];
   const ocrDates = new Set(ocrCandidates.map((event) => event.date));
   // Generic prose parsing remains a useful safety net, but it should not add a
   // second, weaker interpretation next to a date row we reconstructed already.
-  const supplementalCandidates = [...generalCandidates, ...normalizedCandidates].filter((event) => !ocrDates.has(event.date) && !ocrDayOnly.test(cleanOcrLine(event.title)));
-  return markAlternatives(reconcileCandidates(uniqueEvents([...ocrCandidates, ...supplementalCandidates]))).slice(0, 100);
+  const supplementalCandidates = [...generalCandidates, ...normalizedCandidates].filter((event) => {
+    if (ocrDayOnly.test(cleanOcrLine(event.title))) return false;
+    if (tableCandidates.length) return !tableCandidates.some((row) => row.date === event.date && identityText(row.title) === identityText(event.title));
+    return !ocrDates.has(event.date);
+  });
+  return markAlternatives(reconcileCandidates([...ocrCandidates, ...supplementalCandidates]));
 }
 
 // This is deliberately a trace of the existing candidates, not a second event

@@ -1,110 +1,69 @@
 import { NextResponse } from "next/server";
-import { lookup } from "node:dns/promises";
-import { isIP } from "node:net";
-import { buildImageTextReview, extractEventsFromHtml, extractEventsFromText } from "../../../lib/extractor";
-import { icalToEvents } from "../../../lib/ical";
-import { CalendarEvent } from "../../../lib/types";
-import { clientAddress, enforceRateLimit, importLimitPerHour, textImportLimitPerHour } from "../../../lib/rate-limit";
+import { ContentTooLargeError, PrivateAddressError, UnsupportedPortError, fetchPublicPage, isPublicUrl, isStandardWebPort } from "../../../lib/public-fetch";
+import { clientAddress, enforceRateLimit, globalScanLimitPerHour, importLimitPerHour, textImportLimitPerHour } from "../../../lib/rate-limit";
+import { readLimitedJson, RequestTooLargeError } from "../../../lib/request-body";
+import { maxScanPageBytes, maxScanRequestBytes, maxScanTextBytes } from "../../../lib/scan-limits";
+import { runScan, ScanRejectedError, ScanTimeoutError } from "../../../lib/scan-execution";
+import { acquireScanSlot } from "../../../lib/scan-concurrency";
 
-const maxBytes = 2_000_000;
-
-class PrivateAddressError extends Error {}
-class ContentTooLargeError extends Error {}
-
-const isBlockedHost = (hostname: string): boolean => {
-  const host = hostname.replace(/^\[|\]$/g, "").toLowerCase();
-  if (host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local")) return true;
-  if (isIP(host) === 6) {
-    if (host === "::" || host === "::1" || /^f[cd][0-9a-f:]*$/i.test(host) || /^fe[89ab][0-9a-f:]*$/i.test(host)) return true;
-    const mappedIpv4 = host.match(/^(?:::ffff:)?(\d{1,3}(?:\.\d{1,3}){3})$/i)?.[1];
-    return Boolean(mappedIpv4 && isBlockedHost(mappedIpv4));
-  }
-  const parts = host.split(".").map(Number);
-  if (parts.length !== 4 || parts.some((part) => !Number.isInteger(part) || part < 0 || part > 255)) return false;
-  const [first, second] = parts;
-  return first === 0 || first === 10 || first === 127 || first >= 224 || (first === 100 && second >= 64 && second <= 127) || (first === 169 && second === 254) || (first === 172 && second >= 16 && second <= 31) || (first === 192 && second === 168);
-};
-
-const isPublicUrl = (value: URL) => ['http:', 'https:'].includes(value.protocol) && !isBlockedHost(value.hostname);
-
-const assertPublicNetworkTarget = async (url: URL) => {
-  if (!isPublicUrl(url)) throw new PrivateAddressError("The page address is private or unsupported.");
-  const addresses = await lookup(url.hostname, { all: true, verbatim: true });
-  if (!addresses.length || addresses.some(({ address }) => isBlockedHost(address))) throw new PrivateAddressError("The page address resolves to a private network.");
-};
-
-const readResponseText = async (response: Response) => {
-  const declaredLength = Number(response.headers.get("content-length"));
-  if (Number.isFinite(declaredLength) && declaredLength > maxBytes) throw new ContentTooLargeError();
-  if (!response.body) return "";
-  const reader = response.body.getReader();
-  const decoder = new TextDecoder();
-  let bytes = 0;
-  let text = "";
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) return text + decoder.decode();
-      bytes += value.byteLength;
-      if (bytes > maxBytes) { await reader.cancel(); throw new ContentTooLargeError(); }
-      text += decoder.decode(value, { stream: true });
-    }
-  } finally {
-    reader.releaseLock();
-  }
-};
-
-async function fetchPublicPage(start: URL) {
-  let current = start;
-  for (let hop = 0; hop < 4; hop += 1) {
-    await assertPublicNetworkTarget(current);
-    const response = await fetch(current, { headers: { Accept: "text/html, text/calendar, application/ics;q=0.9" }, redirect: "manual", signal: AbortSignal.timeout(10_000) });
-    if (response.status < 300 || response.status >= 400) return { response, url: current };
-    const location = response.headers.get("location");
-    if (!location) return { response, url: current };
-    const next = new URL(location, current);
-    if (!isPublicUrl(next)) throw new PrivateAddressError("The page redirected to a private or unsupported address.");
-    current = next;
-  }
-  throw new Error("The page redirected too many times.");
+export const maxDuration = 20;
+async function boundedScan(work: Parameters<typeof runScan>[0]) {
+  const release = await acquireScanSlot();
+  if (!release) return NextResponse.json({ error: "The scanner is busy. Please try again shortly." }, { status: 503, headers: { "Retry-After": "10" } });
+  try { return NextResponse.json(await runScan(work)); }
+  finally { await release().catch(() => undefined); }
 }
 
 export async function POST(request: Request) {
   try {
-    const { url, text, source } = await request.json() as { url?: string; text?: string; source?: "link" | "text" | "image" };
+    const { url, text, source, timeZone } = await readLimitedJson(request, maxScanRequestBytes) as { url?: string; text?: string; source?: "link" | "text" | "image"; timeZone?: string };
     if (process.env.NODE_ENV === "production" && (!process.env.MONGODB_URI || !process.env.RATE_LIMIT_SECRET)) {
       return NextResponse.json({ error: "Smart import is temporarily unavailable because its safety controls are not configured." }, { status: 503 });
     }
+    const hasText = typeof text === "string" && Boolean(text.trim());
+    if (hasText && Buffer.byteLength(text!, "utf8") > maxScanTextBytes) return NextResponse.json({ error: "Pasted text is larger than the 64 KB scan limit. Try a smaller section." }, { status: 413 });
+    if (timeZone !== undefined && (typeof timeZone !== "string" || timeZone.length > 100)) return NextResponse.json({ error: "Invalid time zone." }, { status: 400 });
+    let target: URL | undefined;
+    if (!hasText) {
+      if (typeof url !== "string" || url.length > 2048) return NextResponse.json({ error: "Enter a public URL." }, { status: 400 });
+      try { target = new URL(url); } catch { return NextResponse.json({ error: "Enter a valid public URL." }, { status: 400 }); }
+      if ((target.protocol === "http:" || target.protocol === "https:") && !isStandardWebPort(target)) return NextResponse.json({ error: "Only standard web ports 80 (HTTP) and 443 (HTTPS) are supported." }, { status: 400 });
+      if (!isPublicUrl(target)) return NextResponse.json({ error: "Only public http(s) pages can be imported." }, { status: 400 });
+    }
     if (process.env.MONGODB_URI && process.env.RATE_LIMIT_SECRET) {
-      const isTextImport = typeof text === "string" && Boolean(text.trim());
-      const rateLimit = await enforceRateLimit({ scope: isTextImport ? "interactive-text-import" : "interactive-url-import", identifiers: [clientAddress(request)], limit: isTextImport ? textImportLimitPerHour : importLimitPerHour, windowMs: 60 * 60 * 1000 });
-      if (!rateLimit.allowed) return NextResponse.json({ error: "Too many import attempts. Please try again later." }, { status: 429, headers: { "Retry-After": String(rateLimit.retryAfterSeconds) } });
+      try {
+        const isTextImport = hasText;
+        const rateLimit = await enforceRateLimit({ scope: isTextImport ? "interactive-text-import" : "interactive-url-import", identifiers: [clientAddress(request)], limit: isTextImport ? textImportLimitPerHour : importLimitPerHour, windowMs: 60 * 60 * 1000 });
+        if (!rateLimit.allowed) return NextResponse.json({ error: "Too many import attempts. Please try again later." }, { status: 429, headers: { "Retry-After": String(rateLimit.retryAfterSeconds) } });
+        const globalLimit = await enforceRateLimit({ scope: "interactive-scan-global", identifiers: ["all-scans"], limit: globalScanLimitPerHour, windowMs: 60 * 60 * 1000 });
+        if (!globalLimit.allowed) return NextResponse.json({ error: "The scanner has reached its shared hourly limit. Please try again later." }, { status: 429, headers: { "Retry-After": String(globalLimit.retryAfterSeconds) } });
+      } catch {
+        console.error("Scanner rate limiting is temporarily unavailable.");
+        return NextResponse.json({ error: "Smart import is temporarily unavailable. Please try again later." }, { status: 503 });
+      }
     }
     if (typeof text === "string" && text.trim()) {
-      if (new TextEncoder().encode(text).byteLength > maxBytes) return NextResponse.json({ error: "Pasted text is larger than the 2 MB import limit." }, { status: 413 });
-      const events = extractEventsFromText(text, source === "image" ? "image" : "text");
-      return NextResponse.json({ sourceUrl: source === "image" ? "pasted-image-text" : "pasted-text", events, ...(source === "image" ? { textReview: buildImageTextReview(text, events) } : {}), passes: [source === "image" ? "ocr-schedule-text" : "pasted-text"] });
+      return await boundedScan({ kind: source === "image" ? "image" : "text", input: text, sourceUrl: source === "image" ? "pasted-image-text" : "pasted-text" });
     }
-    if (!url) return NextResponse.json({ error: "Enter a URL" }, { status: 400 });
-    const target = new URL(url);
-    if (!isPublicUrl(target)) return NextResponse.json({ error: "Only public http(s) pages can be imported." }, { status: 400 });
+    if (!target) return NextResponse.json({ error: "Enter a URL." }, { status: 400 });
 
-    const { response, url: resolvedUrl } = await fetchPublicPage(target);
-    if (!response.ok) return NextResponse.json({ error: `The page returned ${response.status}.` }, { status: 502 });
-    const contentType = response.headers.get("content-type") || "";
-    const raw = await readResponseText(response);
+    const { status, contentType, body: raw, url: resolvedUrl } = await fetchPublicPage(target, maxScanPageBytes);
+    if (status < 200 || status >= 300) return NextResponse.json({ error: `The page returned ${status}.` }, { status: 502 });
 
     if (contentType.includes("text/calendar") || target.pathname.toLowerCase().endsWith(".ics")) {
-      const events = icalToEvents(raw).map((event: CalendarEvent) => ({ ...event, confidence: "high", evidence: "iCalendar feed", sourceUrl: resolvedUrl.toString() }));
-      return NextResponse.json({ sourceUrl: resolvedUrl.toString(), events, passes: ["calendar-feed"] });
+      return await boundedScan({ kind: "calendar", input: raw, sourceUrl: resolvedUrl.toString(), timeZone: typeof timeZone === "string" ? timeZone : "UTC" });
     }
 
-    const events = extractEventsFromHtml(raw, resolvedUrl.toString());
-    return NextResponse.json({ sourceUrl: resolvedUrl.toString(), events, passes: ["structured-data", "html-time-elements"] });
+    return await boundedScan({ kind: "html", input: raw, sourceUrl: resolvedUrl.toString(), timeZone: typeof timeZone === "string" ? timeZone : "UTC" });
   } catch (error) {
+    if (error instanceof RequestTooLargeError) return NextResponse.json({ error: "Request is larger than the import limit." }, { status: 413 });
+    if (error instanceof ScanRejectedError) return NextResponse.json({ error: error.message }, { status: 413 });
+    if (error instanceof ScanTimeoutError) return NextResponse.json({ error: error.message }, { status: 422 });
+    if (error instanceof UnsupportedPortError) return NextResponse.json({ error: "The page redirected to a nonstandard port. Only ports 80 (HTTP) and 443 (HTTPS) are supported." }, { status: 400 });
+    if (error instanceof SyntaxError) return NextResponse.json({ error: "Invalid import request." }, { status: 400 });
     const causeCode = error instanceof Error && error.cause && typeof error.cause === "object" && "code" in error.cause ? String((error.cause as { code?: unknown }).code || "") : "";
     const message = error instanceof ContentTooLargeError
-      ? "This page is larger than the 2 MB import limit."
+      ? "This page is larger than the 2 MB scan limit."
       : error instanceof PrivateAddressError
         ? "Only public http(s) pages can be imported."
         : error instanceof Error && error.name === "TimeoutError"

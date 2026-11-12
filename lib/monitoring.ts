@@ -9,6 +9,7 @@ export type MonitoredCandidate = {
   included: boolean;
   calendarEventId?: string;
   selectedAlternatives: Partial<Record<SelectableField, string>>;
+  listingEvent?: ExtractedEvent;
 };
 
 export type MonitoredSource = {
@@ -32,6 +33,13 @@ export type PendingMonitorReview = {
   removedCount: number;
   conflictCount: number;
 };
+
+// A successful scan supersedes the previous review, including when the site
+// has reverted and there are no longer any changes to review.
+export function replacePendingReview(reviews: PendingMonitorReview[], sourceId: string, review: PendingMonitorReview): PendingMonitorReview[] {
+  const remaining = reviews.filter((item) => item.sourceId !== sourceId);
+  return review.newCount || review.changedCount || review.removedCount || review.conflictCount ? [review, ...remaining] : remaining;
+}
 
 const monitoredFields: SelectableField[] = ["title", "date", "endDate", "startTime", "endTime", "location", "locationUrl", "recurrenceRule", "notes", "allDay"];
 const normalize = (value: string) => value.toLowerCase().replace(/&[a-z#0-9]+;/gi, " ").replace(/[^a-z0-9]+/g, " ").trim();
@@ -72,7 +80,8 @@ export const applySelectedAlternatives = (event: ExtractedEvent, previous?: Moni
 };
 
 const matchScore = (previous: MonitoredCandidate, current: ExtractedEvent) => {
-  const old = previous.event;
+  const listing = previous.listingEvent || previous.event;
+  const old = listing.timeZoneChoice === "source" && listing.timeZoneOptions ? { ...listing, ...listing.timeZoneOptions.local } : listing;
   const title = overlap(old.title, current.title);
   if (title < 0.55) return 0;
   let score = title * 0.65;
@@ -82,20 +91,50 @@ const matchScore = (previous: MonitoredCandidate, current: ExtractedEvent) => {
   return score;
 };
 
-const comparable = (event: ExtractedEvent) => [event.title, event.date, event.endDate, event.startTime, event.endTime, String(Boolean(event.allDay)), event.location, event.locationUrl || "", event.recurrenceRule || "", event.notes].join("\u0001");
+const comparable = (event: ExtractedEvent) => [event.title, event.date, event.endDate, event.startTime, event.endTime, String(Boolean(event.allDay)), event.location, event.locationUrl || "", event.recurrenceRule || "", event.notes, event.status || ""].join("\u0001");
 
 export function prepareReview(source: MonitoredSource, scanned: ExtractedEvent[]) {
   const unused = new Set(source.candidates.map((candidate) => candidate.key));
+  // Reserve exact matches before considering looser matches. Otherwise, a new
+  // listing earlier in the page can consume the old event that exactly matches
+  // a later listing.
+  const reserved = new Set<string>();
+  const exactMatches = scanned.map((event) => {
+    const key = sourceCandidateKey(event);
+    const previous = source.candidates.find((item) => item.key === key && !reserved.has(item.key));
+    if (previous) reserved.add(previous.key);
+    return previous;
+  });
+  const oldTitles = source.candidates.map((item) => normalize((item.listingEvent || item.event).title));
+  const newTitles = scanned.map((item) => normalize(item.title));
   let newCount = 0; let changedCount = 0; let conflicts = 0;
-  const events = scanned.map((candidate) => {
-    const exact = source.candidates.find((previous) => unused.has(previous.key) && previous.key === sourceCandidateKey(candidate));
-    const nearest = source.candidates.filter((previous) => unused.has(previous.key)).map((previous) => ({ previous, score: matchScore(previous, candidate) })).sort((a, b) => b.score - a.score)[0];
-    const previous = exact || nearest?.previous;
-    if (!previous || (!exact && (nearest?.score || 0) < 0.72)) { newCount += 1; return candidate; }
+  const events = scanned.map((candidate, index) => {
+    const exact = exactMatches[index];
+    const title = normalize(candidate.title);
+    const repeatedTitle = oldTitles.filter((value) => value === title).length > 1 || newTitles.filter((value) => value === title).length > 1;
+    const matches = exact ? [] : source.candidates.filter((previous) => unused.has(previous.key) && !reserved.has(previous.key) && !(repeatedTitle && (previous.listingEvent || previous.event).date !== candidate.date)).map((previous) => ({ previous, score: matchScore(previous, candidate) })).sort((a, b) => b.score - a.score);
+    const nearest = matches[0];
+    const tied = nearest && matches[1] && Math.abs(nearest.score - matches[1].score) < 1e-9;
+    const previous = exact || (!tied && nearest?.score >= 0.72 ? nearest.previous : undefined);
+    if (!previous) { newCount += 1; return candidate; }
     unused.delete(previous.key);
-    const resolved = applySelectedAlternatives(candidate, previous);
+    const sourceChoice = previous.event.timeZoneChoice === "source";
+    const adjusted = sourceChoice && candidate.timeZoneOptions ? { ...candidate, ...candidate.timeZoneOptions.source, timeZoneChoice: "source" as const } : candidate;
+    const resolved = applySelectedAlternatives(adjusted, previous);
+    if (sourceChoice && !candidate.timeZoneOptions) resolved.conflicts++;
+    // Keep previously reviewed detail values when the listing has not changed
+    // that field. A listing change remains visible for the next review.
+    if (previous.listingEvent && previous.event.detailScanned) {
+      for (const field of monitoredFields) {
+        if (fieldValue(candidate, field) === fieldValue(previous.listingEvent, field)) resolved.event = setField(resolved.event, field, fieldValue(previous.event, field));
+      }
+      if (candidate.status === previous.listingEvent.status) resolved.event.status = previous.event.status;
+      resolved.event = { ...resolved.event, previouslyDetailScanned: true, detailScanned: true, listingSnapshot: candidate, eventPageUrl: candidate.eventPageUrl || previous.event.eventPageUrl };
+    }
     conflicts += resolved.conflicts;
-    if (comparable(resolved.event) !== comparable(previous.event)) changedCount += 1;
+    const priorListing = previous.listingEvent || previous.event;
+    const priorComparable = priorListing.timeZoneChoice === "source" && priorListing.timeZoneOptions ? { ...priorListing, ...priorListing.timeZoneOptions.local } : priorListing;
+    if (comparable(candidate) !== comparable(priorComparable)) changedCount += 1;
     return { ...resolved.event, monitorPreviousKey: previous.key };
   });
   const removedCount = source.candidates.filter((candidate) => candidate.included && unused.has(candidate.key)).length;
