@@ -6,7 +6,7 @@ const ts = require('typescript');
 const root = path.join(__dirname, '..');
 const output = path.join(root, '.scan-worker');
 fs.mkdirSync(output, { recursive: true });
-for (const file of ['types', 'event-time', 'scan-limits', 'extractor', 'ical', 'scan-worker']) {
+for (const file of ['types', 'event-time', 'recurrence', 'scan-limits', 'extractor', 'ical', 'scan-worker']) {
   const source = fs.readFileSync(path.join(root, 'lib', `${file}.ts`), 'utf8');
   const compiled = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true } });
   const destination = path.join(output, `${file}.js`);

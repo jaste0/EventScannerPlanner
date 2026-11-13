@@ -1,7 +1,7 @@
 import type { CalendarEvent } from "./types";
 import { addCalendarDays, validCalendarDate } from "./event-time";
+import { occursOn, parseRecurrence } from "./recurrence";
 
-const weekdayCodes = ["SU", "MO", "TU", "WE", "TH", "FR", "SA"];
 const dayNumber = (date: string) => Math.floor(Date.parse(`${date}T00:00:00Z`) / 86400000);
 function shift(date: string, time: string, minutes: number) {
   const [hour, minute] = time.split(":").map(Number);
@@ -26,14 +26,14 @@ export function displayEventsForDay(events: CalendarEvent[], day: string, minute
   for (const event of events) {
     if (!validCalendarDate(event.date) || !validCalendarDate(event.endDate || event.date)) continue;
     const possibleStarts = [event.date];
-    const weekday = event.recurrenceRule?.match(/(?:^|;)BYDAY=(SU|MO|TU|WE|TH|FR|SA)(?:;|$)/i)?.[1]?.toUpperCase();
-    if (weekday && /(?:^|;)FREQ=WEEKLY(?:;|$)/i.test(event.recurrenceRule || "")) {
+    const recurrence = parseRecurrence(event.recurrenceRule);
+    if (recurrence) {
       const durationDays = Math.max(0, dayNumber(event.endDate || event.date) - dayNumber(event.date));
       // Display offsets are bounded to 28 hours. Look behind for multi-day
       // occurrences and forward for an occurrence shifted to the prior day.
       for (let delta = -Math.min(durationDays + 2, 366); delta <= 2; delta++) {
         const candidate = addCalendarDays(day, delta);
-        if (validCalendarDate(candidate) && candidate > event.date && weekdayCodes[new Date(`${candidate}T00:00:00Z`).getUTCDay()] === weekday) possibleStarts.push(candidate);
+        if (validCalendarDate(candidate) && candidate > event.date && occursOn(event.date, event.startTime, event.recurrenceRule!, candidate)) possibleStarts.push(candidate);
       }
     }
     for (const start of possibleStarts) {
@@ -52,17 +52,17 @@ export function upcomingEvents(events: CalendarEvent[], today: string, minutes: 
   for (const event of events) {
     if (!validCalendarDate(event.date) || !validCalendarDate(event.endDate || event.date)) continue;
     const starts = [event.date];
-    const weekday = event.recurrenceRule?.match(/(?:^|;)BYDAY=(SU|MO|TU|WE|TH|FR|SA)(?:;|$)/i)?.[1]?.toUpperCase();
-    if (weekday && /(?:^|;)FREQ=WEEKLY(?:;|$)/i.test(event.recurrenceRule || "")) {
-      const dayIndex = weekdayCodes.indexOf(weekday);
-      const originalDay = new Date(`${event.date}T00:00:00Z`).getUTCDay();
-      const firstDelta = (dayIndex - originalDay + 7) % 7 || 7;
+    const recurrence = parseRecurrence(event.recurrenceRule);
+    if (recurrence) {
       const duration = Math.max(0, dayNumber(event.endDate || event.date) - dayNumber(event.date));
-      const earliest = dayNumber(today) - duration - 2;
-      const weeks = Math.max(0, Math.floor((earliest - dayNumber(event.date) - firstDelta) / 7));
-      for (let i = 0; i < 3; i++) {
-        const candidate = addCalendarDays(event.date, firstDelta + (weeks + i) * 7);
-        if (validCalendarDate(candidate)) starts.push(candidate);
+      // At most four years are needed to reach the next leap-day occurrence.
+      for (let delta = -Math.min(duration + 2, 366); delta <= 1465; delta++) {
+        const candidate = addCalendarDays(today, delta);
+        if (recurrence.until && candidate > recurrence.until) break;
+        if (validCalendarDate(candidate) && candidate > event.date && occursOn(event.date, event.startTime, event.recurrenceRule!, candidate)) {
+          const displayed = displayOccurrence(event, candidate, minutes);
+          if (displayed.endDate > today || (displayed.endDate === today && (displayed.allDay || displayed.date === today || displayed.endTime !== "00:00"))) { starts.push(candidate); break; }
+        }
       }
     }
     const next = starts.map((start) => displayOccurrence(event, start, minutes)).filter((item) => item.endDate > today || (item.endDate === today && (item.allDay || item.date === today || item.endTime !== "00:00"))).sort((a, b) => `${a.date}${a.startTime}`.localeCompare(`${b.date}${b.startTime}`))[0];

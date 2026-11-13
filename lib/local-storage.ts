@@ -1,4 +1,4 @@
-import type { CalendarEvent } from "./types";
+import { isEventColor, type CalendarEvent } from "./types";
 import { eventTimeProblem } from "./event-time";
 
 const record = (value: unknown): value is Record<string, unknown> => Boolean(value && typeof value === "object" && !Array.isArray(value));
@@ -19,8 +19,9 @@ export function probeLocalStorage(storage: () => StorageAccess, key: string, fai
 
 function validEventShape(value: unknown): value is CalendarEvent {
   if (!record(value) || !["id", "title", "date", "endDate", "startTime", "endTime", "location", "notes"].every((key) => typeof value[key] === "string")) return false;
-  if (!value.id || !(typeof value.color === "string" && ["green", "yellow", "blue", "coral"].includes(value.color))) return false;
+  if (!value.id || !isEventColor(value.color)) return false;
   if (value.allDay !== undefined && typeof value.allDay !== "boolean") return false;
+  if (value.labelIds !== undefined && (!Array.isArray(value.labelIds) || !value.labelIds.every((id) => typeof id === "string"))) return false;
   if (!["locationUrl", "recurrenceRule", "sourceUid", "recurrenceId", "monitorSourceId", "monitorEventKey"].every((key) => optionalString(value[key]))) return false;
   if (value.locationType !== undefined && value.locationType !== "physical" && value.locationType !== "online") return false;
   if (value.status !== undefined && !["cancelled", "postponed", "rescheduled"].includes(String(value.status))) return false;

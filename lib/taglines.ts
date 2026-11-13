@@ -16,6 +16,7 @@ export const taglines: Tagline[] = [
   { id: "matters", text: DEFAULT_TAGLINE },
   { id: "started", text: "Let's get started.", onlyAfter: ["startup"] },
   { id: "work-for-you", text: "Have your calendar work for you." },
+  { id: "paste-parse-plan", text: "Paste, parse, plan." },
   { id: "anything", text: "Make room for anything", weight: 0.15 },
   { id: "zero-test", text: "000 00000 0000 00 0000 000000 000 0000 000000000 00 00000 0000000 0000. 0000000." },
   { id: "save-time", text: "It's that easy to save time.", onlyAfter: ["import", "smart-import"] },

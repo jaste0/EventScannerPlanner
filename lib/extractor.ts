@@ -4,6 +4,7 @@ import type { Element } from "domhandler";
 import * as chrono from "chrono-node";
 import { addCalendarDays, estimatedEnd, isoInTimeZone, timeZoneOptions, validCalendarDate, validClock } from "./event-time";
 import { limitedCandidates, maxScanCandidates, ScanLimitError } from "./scan-limits";
+import type { IcalCategory } from "./ical";
 
 type ExtractionConfidence = "high" | "medium" | "low";
 export type ExtractedFieldAlternative = { value: string; confidence: ExtractionConfidence; source?: "detail" };
@@ -18,6 +19,7 @@ export type ExtractedEvent = CalendarEvent & {
   // on a few fields is not proof that every field describes the same event.
   supportingEvidence?: string[];
   sourceUrl: string;
+  importedCategories?: IcalCategory[];
   eventPageUrl?: string;
   detailScanned?: boolean;
   explicitFields?: AlternativeField[];
@@ -1015,7 +1017,7 @@ export function extractEventsFromHtml(html: string, sourceUrl: string, timeZone?
   }
 
   // Pass 5: recurring sentences such as “every Sunday at 2:00 PM”.
-  const recurringPattern = /\b(?:every|each)\s+(Sunday|Monday|Tuesday|Wednesday|Thursday|Friday|Saturday)s?\b(?:\s+(?:at|from)\s+([^.;!?]{3,30}))?/gi;
+  const recurringPattern = /\b(?:(?:every|each)\s+(Sunday|Monday|Tuesday|Wednesday|Thursday|Friday|Saturday)s?|daily|every\s+day)\b(?:\s+(?:at|from)\s+([^.;!?]{3,30}))?/gi;
   let recurringMatch: RegExpExecArray | null;
   let recurringIndex = 0;
   while ((recurringMatch = recurringPattern.exec(text))) {
@@ -1027,7 +1029,11 @@ export function extractEventsFromHtml(html: string, sourceUrl: string, timeZone?
     const location = locationFromText(sentence, sourceUrl);
     const sourceTitle = documentTitle(html);
     const notesAlternatives = noteCandidates(sentence, "medium");
-    found.push({ id: `recurring-${Date.now()}-${recurringIndex++}`, title: `${sourceTitle} schedule`, date: nextWeekday(weekday, startTime), endDate: nextWeekday(weekday, startTime), startTime, endTime: times[1] || defaultEndTime(startTime), allDay: false, ...location, notes: "", color: "yellow", confidence: titleHasSubstantiveSignal(sourceTitle) ? "medium" : "low", evidence: "Recurring schedule sentence", sourceUrl, recurrenceRule: `FREQ=WEEKLY;BYDAY=${weekday.slice(0, 2).toUpperCase()}`, ...(notesAlternatives.length ? { fieldAlternatives: { notes: notesAlternatives } } : {}) });
+    const now = new Date();
+    if (!weekday) { const [hour, minute] = startTime.split(":").map(Number); if (now.getHours() * 60 + now.getMinutes() >= hour * 60 + minute) now.setDate(now.getDate() + 1); }
+    const date = weekday ? nextWeekday(weekday, startTime) : `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
+    const endTime = times[1] || defaultEndTime(startTime);
+    found.push({ id: `recurring-${Date.now()}-${recurringIndex++}`, title: `${sourceTitle} schedule`, date, endDate: endTime <= startTime ? addCalendarDays(date, 1) : date, startTime, endTime, allDay: false, ...location, notes: "", color: "yellow", confidence: titleHasSubstantiveSignal(sourceTitle) ? "medium" : "low", evidence: "Recurring schedule sentence", sourceUrl, recurrenceRule: weekday ? `FREQ=WEEKLY;BYDAY=${weekday.slice(0, 2).toUpperCase()}` : "FREQ=DAILY", ...(notesAlternatives.length ? { fieldAlternatives: { notes: notesAlternatives } } : {}) });
   }
 
   const deduped = reconcileCandidates(found);

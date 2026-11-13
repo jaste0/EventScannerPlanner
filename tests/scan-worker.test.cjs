@@ -10,6 +10,13 @@ test('scanner worker processes ordinary text and returns candidates', async () =
   assert.ok(result.events.some((event) => event.title === 'Community Workshop'));
 });
 
+test('iCalendar feed candidates retain category names and standard colors', async () => {
+  const input = 'BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:a@example.org\r\nDTSTART:20270312T190000\r\nSUMMARY:Workshop\r\nCOLOR:orchid\r\nCATEGORIES:School,Community\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n';
+  const result = await runScan({ kind:'calendar', input, sourceUrl:'https://example.org/events.ics', timeZone:'UTC' });
+  assert.equal(result.events[0].color, 'orchid');
+  assert.deepEqual(result.events[0].importedCategories, [{name:'School'}, {name:'Community'}]);
+});
+
 test('scanner rejects oversized text and overly deep HTML', async () => {
   await assert.rejects(runScan({ kind:'text', input:'x'.repeat(64001), sourceUrl:'pasted-text' }), ScanRejectedError);
   await assert.rejects(runScan({ kind:'html', input:'<div>'.repeat(70) + 'text' + '</div>'.repeat(70), sourceUrl:'https://example.org' }), ScanRejectedError);

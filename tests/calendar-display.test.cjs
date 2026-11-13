@@ -42,3 +42,17 @@ test('upcoming includes ongoing multi-day events but not midnight endings', () =
   assert.equal(upcomingEvents([midnight], '2027-03-12', 0).length, 0);
   assert.equal(upcomingEvents([{ ...allDay, recurrenceRule:'FREQ=WEEKLY;BYDAY=WE' }], '2027-03-18', 0)[0].date, '2027-03-17');
 });
+
+test('daily, biweekly, monthly and yearly repeats obey their end dates', () => {
+  const daily = { ...base, recurrenceRule:'FREQ=DAILY;UNTIL=20270314T235959' };
+  assert.equal(displayEventsForDay([daily], '2027-03-14', 0).length, 1);
+  assert.equal(displayEventsForDay([daily], '2027-03-15', 0).length, 0);
+  const biweekly = { ...base, recurrenceRule:'FREQ=WEEKLY;INTERVAL=2;BYDAY=FR' };
+  assert.equal(displayEventsForDay([biweekly], '2027-03-19', 0).length, 0);
+  assert.equal(displayEventsForDay([biweekly], '2027-03-26', 0).length, 1);
+  const monthly = { ...base, date:'2027-01-31', endDate:'2027-01-31', recurrenceRule:'FREQ=MONTHLY' };
+  assert.equal(displayEventsForDay([monthly], '2027-02-28', 0).length, 0);
+  assert.equal(displayEventsForDay([monthly], '2027-03-31', 0).length, 1);
+  const leap = { ...base, date:'2028-02-29', endDate:'2028-02-29', recurrenceRule:'FREQ=YEARLY' };
+  assert.equal(upcomingEvents([leap], '2029-01-01', 0)[0].date, '2032-02-29');
+});

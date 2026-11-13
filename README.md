@@ -4,9 +4,9 @@ EventScannerPlanner is a Next.js calendar workspace that scans public schedules,
 
 ## Privacy and persistence
 
-Calendar events are deliberately stored only in the current browser's `localStorage`, under an `event-scanner-planner-` key. There are no accounts, passwords, browser identifiers, or database copies of event titles, notes, URLs, or pasted schedules.
+Calendar events are deliberately stored only in the current browser's `localStorage`, under an `event-scanner-planner-` key. There are no accounts, passwords, or database copies of event titles, notes, URLs, or pasted schedules. When optional analytics is enabled, the browser also stores a random identifier used to estimate the number of browsers that have interacted with the app.
 
-MongoDB is used for anonymous daily aggregate product metrics and for protecting the public scanner with rate-limit counters and short-lived execution slots. It never stores supplied URLs, pasted text, calendar details, or raw IP addresses. Request keys for rate limiting are HMAC-hashed; execution slots use temporary random ownership tokens, not user identities.
+MongoDB is used for daily aggregate product metrics, a pseudonymous browser count, and for protecting the public scanner with rate-limit counters and short-lived execution slots. It never stores supplied URLs, pasted text, calendar details, raw browser identifiers, or raw IP addresses. Browser and rate-limit identifiers are HMAC-hashed; execution slots use temporary random ownership tokens. The browser count is approximate: private browsing, cleared data, multiple browsers or devices, and blocked storage can cause duplicate or missing counts.
 
 Only one tab can edit this browser's calendar at a time. Other tabs wait until it closes. If browser storage fails or saved records are malformed, the app warns that changes are not being saved and leaves the original stored data untouched.
 
@@ -58,7 +58,7 @@ To test anonymous metrics locally, create an ignored `.env.local`, set `MONGODB_
 3. Add Vercel connectivity to the Atlas IP access list. Vercel's default outbound IP addresses change, so a Free Vercel project commonly requires `0.0.0.0/0`. This permits connection attempts, not database access; a strong least-privilege database user and server-only environment variable remain required.
 4. In Vercel Project Settings → Environment Variables, add the Atlas connection string as `MONGODB_URI`, set `MONGODB_DB=CalendarUsage`, set `NEXT_PUBLIC_ANALYTICS_ENABLED=true`, and add a generated `RATE_LIMIT_SECRET` (at least 32 random characters) for Production and Preview. Optionally set `RATE_LIMIT_IMPORTS_PER_HOUR` (defaults to `20`), `RATE_LIMIT_TEXT_IMPORTS_PER_HOUR` (defaults to `120`), `RATE_LIMIT_SCANS_GLOBAL_PER_HOUR` (defaults to `300` across all users), and `RATE_LIMIT_USAGE_PER_HOUR` (defaults to `240`). Mark `MONGODB_URI` and `RATE_LIMIT_SECRET` as Sensitive. Do not create a `NEXT_PUBLIC_MONGODB_URI` or `NEXT_PUBLIC_RATE_LIMIT_SECRET` variable.
 5. Push this repository to GitHub, import it into Vercel, and deploy. Redeploy after changing environment variables.
-6. Use EventScannerPlanner normally, then inspect the `usage_daily`, `rate_limit_windows`, and `scan_execution_slots` collections that the app creates inside `CalendarUsage`. The latter two contain short-lived counters and execution leases—never raw IP addresses, calendar data, URLs, or text. Calendar events should not appear in Atlas. The manually created `CalendarData` collection is not used by this app and can remain empty or be deleted in Atlas.
+6. Use EventScannerPlanner normally, then inspect the `usage_daily`, `usage_visitors`, `rate_limit_windows`, and `scan_execution_slots` collections that the app creates inside `CalendarUsage`. Count the `usage_visitors` documents to estimate interacting browsers; each contains a hashed random identifier and first-seen day. The latter two collections contain short-lived counters and execution leases. Calendar events should not appear in Atlas. The manually created `CalendarData` collection is not used by this app and can remain empty or be deleted in Atlas.
 
 ## Website extraction
 

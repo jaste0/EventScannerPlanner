@@ -26,6 +26,23 @@ export function estimatedEnd(date: string, time: string) {
   return { endDate: hour === 23 ? addCalendarDays(date, 1) : date, endTime: `${String((hour + 1) % 24).padStart(2, "0")}:${String(minute).padStart(2, "0")}` };
 }
 
+// Keep the opposite edge valid after a deliberate edit, but leave incomplete
+// inputs alone while the browser is still letting the user type.
+export function adjustEventRange<T extends { date: string; endDate: string; startTime: string; endTime: string; allDay?: boolean }>(event: T, field: "date" | "endDate" | "startTime" | "endTime"): T {
+  if (!validCalendarDate(event.date) || !validCalendarDate(event.endDate)) return event;
+  const forward = field === "date" || field === "startTime";
+  let next = { ...event };
+  if (next.endDate < next.date) next = forward ? { ...next, endDate: next.date } : { ...next, date: next.endDate };
+  if (next.allDay || !validClock(next.startTime) || !validClock(next.endTime) || next.date !== next.endDate || next.endTime > next.startTime) return next;
+  if (forward) {
+    const end = estimatedEnd(next.date, next.startTime);
+    return validCalendarDate(end.endDate) ? { ...next, ...end } : next;
+  }
+  const [hour, minute] = next.endTime.split(":").map(Number);
+  const date = hour === 0 ? addCalendarDays(next.endDate, -1) : next.endDate;
+  return validCalendarDate(date) ? { ...next, date, startTime: `${String((hour + 23) % 24).padStart(2, "0")}:${String(minute).padStart(2, "0")}` } : next;
+}
+
 // Structured timestamps with an explicit offset describe an instant, so show
 // them in the browser's time zone instead of copying the source's clock time.
 export function isoInTimeZone(raw: string, timeZone?: string): { date: string; time: string; allDay: false } | null {

@@ -15,6 +15,11 @@ const { matchDetailEvent, withDetailOptions } = require('../lib/event-detail.ts'
 const { prepareReview, sourceCandidateKey } = require('../lib/monitoring.ts');
 const url = 'https://example.org/calendar';
 
+test('plain language daily schedules produce a daily recurrence', () => {
+  const events = extractEventsFromText('Library opens daily at 2:00 PM.');
+  assert.ok(events.some((event) => event.recurrenceRule === 'FREQ=DAILY' && event.startTime === '14:00'));
+});
+
 test('impossible structured and natural-language dates are not converted into real events', () => {
   const html = '<script type="application/ld+json">{"@type":"Event","name":"Science Workshop","startDate":"2027-02-30"}</script>';
   assert.ok(!extractEventsFromHtml(html, url).some((event) => event.evidence === 'Schema.org event data'));

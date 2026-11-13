@@ -25,7 +25,7 @@ test('all-day events use exclusive iCalendar ends and validate dates', () => {
 });
 
 test('unsupported recurrence and exceptions skip the entire affected series', () => {
-  const result = parseIcal(calendar('UID:series@example\r\nDTSTART:20270312T190000\r\nRRULE:FREQ=WEEKLY;BYDAY=FR', 'UID:series@example\r\nRECURRENCE-ID:20270319T190000\r\nDTSTART:20270319T200000', 'UID:monthly@example\r\nDTSTART:20270312T190000\r\nRRULE:FREQ=MONTHLY', 'UID:weekly@example\r\nDTSTART:20270312T190000\r\nRRULE:FREQ=WEEKLY;BYDAY=FR'));
+  const result = parseIcal(calendar('UID:series@example\r\nDTSTART:20270312T190000\r\nRRULE:FREQ=WEEKLY;BYDAY=FR', 'UID:series@example\r\nRECURRENCE-ID:20270319T190000\r\nDTSTART:20270319T200000', 'UID:hourly@example\r\nDTSTART:20270312T190000\r\nRRULE:FREQ=HOURLY', 'UID:weekly@example\r\nDTSTART:20270312T190000\r\nRRULE:FREQ=WEEKLY;BYDAY=FR'));
   assert.equal(result.unsupported, 3); assert.deepEqual(result.events.map((event) => event.sourceUid), ['weekly@example']);
 });
 
@@ -49,7 +49,7 @@ test('replacement files must have balanced calendar components', () => {
   assert.equal(completeIcalendar('not a calendar'), false);
   assert.equal(canReplaceCalendar(parseIcal(calendar('UID:a@example\r\nDTSTART:20270312T190000'))), true);
   assert.equal(canReplaceCalendar(parseIcal(calendar('UID:a@example\r\nDTSTART:20270230T190000'))), false);
-  assert.equal(canReplaceCalendar(parseIcal(calendar('UID:a@example\r\nDTSTART:20270312T190000\r\nRRULE:FREQ=MONTHLY'))), false);
+  assert.equal(canReplaceCalendar(parseIcal(calendar('UID:a@example\r\nDTSTART:20270312T190000\r\nRRULE:FREQ=HOURLY'))), false);
   assert.equal(canReplaceCalendar(parseIcal('BEGIN:VCALENDAR\r\nEND:VCALENDAR')), false);
 });
 
@@ -65,10 +65,48 @@ test('export preserves a known instant and app-specific status and color', () =>
   assert.match(edited, /DTSTART:20270312T100000\r\n/);
 });
 
+test('labels and CSS colors round-trip with escaped and folded categories', () => {
+  const labels = [{ id:'one', name:'Arts, music; and \\ more', color:'hotpink' }, { id:'two', name:'École très longue '.repeat(3).trim(), color:'#aabbcc' }];
+  const event = { id:'cat-123', title:'Meeting', date:'2027-03-12', endDate:'2027-03-12', startTime:'19:00', endTime:'20:00', location:'', notes:'', color:'teal', labelIds:['one','two'] };
+  const output = eventsToIcal([event], labels);
+  assert.match(output, /COLOR:teal\r\n/);
+  assert.match(output, /CATEGORIES:Arts\\, music\\; and/);
+  assert.ok(output.split('\r\n').every((line) => Buffer.byteLength(line, 'utf8') <= 75));
+  const parsed = parseIcal(output);
+  assert.equal(parsed.events[0].color, 'teal');
+  assert.deepEqual(parsed.categoriesByEventId[parsed.events[0].id], labels.map(({ name, color }) => ({ name, color })));
+});
+
+test('external categories and named event colors import without private metadata', () => {
+  const parsed = parseIcal(calendar('UID:external@example\r\nDTSTART:20270312T190000\r\nSUMMARY:Event\r\nCOLOR:orchid\r\nCATEGORIES:Work\\, School,Personal\r\nCATEGORIES:More'));
+  assert.equal(parsed.events[0].color, 'orchid');
+  assert.deepEqual(parsed.categoriesByEventId[parsed.events[0].id], [{ name:'Work, School' }, { name:'Personal' }, { name:'More' }]);
+});
+
+test('literal backslashes in categories are not mistaken for escapes', () => {
+  const labels = [{ id:'x', name:'Files \\next, \\notes', color:'teal' }];
+  const event = { id:'x', title:'Test', date:'2027-03-12', endDate:'2027-03-12', startTime:'19:00', endTime:'20:00', location:'', notes:'', color:'green', labelIds:['x'] };
+  const parsed = parseIcal(eventsToIcal([event], labels));
+  assert.deepEqual(parsed.categoriesByEventId[parsed.events[0].id], [{name:labels[0].name,color:'teal'}]);
+});
+
 test('older numeric source offsets can be recovered without guessing a named zone', () => {
   const event = parseIcal(calendar('UID:old@example\r\nDTSTART:20270312T190000Z'), 'America/Los_Angeles').events[0];
   delete event.timeZoneOptions.utcStart; delete event.timeZoneOptions.utcEnd;
   assert.match(eventsToIcal([event]), /DTSTART:20270312T190000Z/);
   event.timeZoneOptions.sourceLabel = 'Source time (America/Los Angeles)';
   assert.doesNotMatch(eventsToIcal([event]), /DTSTART:20270312T190000Z/);
+});
+
+test('supported repeats and inclusive end dates survive iCalendar export and import', () => {
+  for (const rule of ['FREQ=DAILY;UNTIL=20270314T235959', 'FREQ=WEEKLY;INTERVAL=2;BYDAY=FR', 'FREQ=MONTHLY', 'FREQ=YEARLY']) {
+    const input = calendar(`UID:repeat@example\r\nDTSTART:20270312T190000\r\nDTEND:20270312T200000\r\nRRULE:${rule}`);
+    const parsed = parseIcal(input); assert.equal(parsed.events.length, 1, rule);
+    assert.equal(parseIcal(eventsToIcal(parsed.events)).events[0].recurrenceRule, rule);
+  }
+  const allDay = parseIcal(calendar('UID:days@example\r\nDTSTART;VALUE=DATE:20270312\r\nRRULE:FREQ=DAILY;UNTIL=20270314'));
+  assert.match(eventsToIcal(allDay.events), /RRULE:FREQ=DAILY;UNTIL=20270314\r\n/);
+  const overnight = parseIcal(calendar('UID:night@example\r\nDTSTART:20270312T230000\r\nDTEND:20270313T010000\r\nRRULE:FREQ=DAILY'));
+  assert.equal(overnight.events.length, 1);
+  assert.equal(parseIcal(eventsToIcal(overnight.events)).events[0].endDate, '2027-03-13');
 });
