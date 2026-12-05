@@ -16,7 +16,7 @@ An `.ics` export is an event copy for calendar interoperability, not a complete 
 
 ## Taglines
 
-The optional rotating messages are defined in `lib/taglines.ts`. Replace the placeholder entries or add entries like:
+The optional rotating messages are defined in `lib/taglines.ts`. Add entries like:
 
 ```ts
 { id: "unique-name", text: "A general message.", weight: 1 },
@@ -25,7 +25,7 @@ The optional rotating messages are defined in `lib/taglines.ts`. Replace the pla
 { id: "activity", text: "Time to {choice}.", fill: "activities" },
 ```
 
-Each `id` should be unique. Omit `onlyAfter` for a message eligible after any supported action. The `weight` is relative: 2 is twice as likely as 1 and 0.5 is half as likely. Edit `taglineWordLists` to add or change named lists, then set `fill` to the chosen list name and put `{choice}` where its text should appear. `startup` covers page load and returning to a hidden tab after more than five minutes. Other triggers are listed in `TaglineTrigger`. Changing taglines are disabled by default and the preference stays in the browser.
+Each `id` should be unique. Omit `onlyAfter` for a message eligible after any supported action. The `weight` is relative: 2 is twice as likely as 1 and 0.5 is half as likely. Edit `taglineWordLists` to add or change named lists, then set `fill` to the chosen list name and put `{choice}` where its text should appear. The `activities` list currently contains temporary examples. `startup` covers page load and returning to a hidden tab after more than five minutes; post-import messages use both `import` and `smart-import`. Other triggers are listed in `TaglineTrigger`. Changing taglines are disabled by default and the preference stays in the browser.
 
 ## Project structure
 

@@ -5,6 +5,7 @@ import { readLimitedJson, RequestTooLargeError } from "../../../lib/request-body
 import { maxScanPageBytes, maxScanRequestBytes, maxScanTextBytes } from "../../../lib/scan-limits";
 import { runScan, ScanRejectedError, ScanTimeoutError } from "../../../lib/scan-execution";
 import { acquireScanSlot } from "../../../lib/scan-concurrency";
+import { normalizeImportUrl } from "../../../lib/import-url";
 
 export const maxDuration = 20;
 async function boundedScan(work: Parameters<typeof runScan>[0]) {
@@ -26,7 +27,9 @@ export async function POST(request: Request) {
     let target: URL | undefined;
     if (!hasText) {
       if (typeof url !== "string" || url.length > 2048) return NextResponse.json({ error: "Enter a public URL." }, { status: 400 });
-      try { target = new URL(url); } catch { return NextResponse.json({ error: "Enter a valid public URL." }, { status: 400 }); }
+      const normalized = normalizeImportUrl(url);
+      if (!normalized) return NextResponse.json({ error: "Enter a valid public URL." }, { status: 400 });
+      target = new URL(normalized);
       if ((target.protocol === "http:" || target.protocol === "https:") && !isStandardWebPort(target)) return NextResponse.json({ error: "Only standard web ports 80 (HTTP) and 443 (HTTPS) are supported." }, { status: 400 });
       if (!isPublicUrl(target)) return NextResponse.json({ error: "Only public http(s) pages can be imported." }, { status: 400 });
     }
