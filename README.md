@@ -47,19 +47,6 @@ Open [http://localhost:3000](http://localhost:3000). Without environment variabl
 
 Use `npm run dev` and `npm run build`, which compile the isolated scanner worker first. Restart the development server after editing scanner code so its worker is rebuilt.
 
-While the development server is running, open [http://localhost:3000/dev-preview](http://localhost:3000/dev-preview) to inspect sample warnings and dialogs. These previews simulate actions without changing the calendar or calling the scanner or database. The page returns 404 in production. The previews are for inspecting the interface; they do not simulate every real failure or replace the automated tests (`npm test`).
-
-To test anonymous metrics locally, create an ignored `.env.local`, set `MONGODB_URI`, `MONGODB_DB`, and `RATE_LIMIT_SECRET`, then set `NEXT_PUBLIC_ANALYTICS_ENABLED` to `true` and restart the server. Keep `.env.local` private; it is ignored by Git.
-
-## Deploy to Vercel with MongoDB Atlas
-
-1. Use the existing Atlas cluster `CalendarUse` and database `CalendarUsage`. The cluster is already encoded in `MONGODB_URI`; configure the database separately with `MONGODB_DB=CalendarUsage`.
-2. Create a dedicated database user with `readWrite` access to the `CalendarUsage` database only. Use a generated password.
-3. Add Vercel connectivity to the Atlas IP access list. Vercel's default outbound IP addresses change, so a Free Vercel project commonly requires `0.0.0.0/0`. This permits connection attempts, not database access; a strong least-privilege database user and server-only environment variable remain required.
-4. In Vercel Project Settings → Environment Variables, add the Atlas connection string as `MONGODB_URI`, set `MONGODB_DB=CalendarUsage`, set `NEXT_PUBLIC_ANALYTICS_ENABLED=true`, and add a generated `RATE_LIMIT_SECRET` (at least 32 random characters) for Production and Preview. Optionally set `RATE_LIMIT_IMPORTS_PER_HOUR` (defaults to `20`), `RATE_LIMIT_TEXT_IMPORTS_PER_HOUR` (defaults to `120`), `RATE_LIMIT_SCANS_GLOBAL_PER_HOUR` (defaults to `300` across all users), and `RATE_LIMIT_USAGE_PER_HOUR` (defaults to `240`). Mark `MONGODB_URI` and `RATE_LIMIT_SECRET` as Sensitive. Do not create a `NEXT_PUBLIC_MONGODB_URI` or `NEXT_PUBLIC_RATE_LIMIT_SECRET` variable.
-5. Push this repository to GitHub, import it into Vercel, and deploy. Redeploy after changing environment variables.
-6. Use EventScannerPlanner normally, then inspect the `usage_daily`, `usage_visitors`, `rate_limit_windows`, and `scan_execution_slots` collections that the app creates inside `CalendarUsage`. Count the `usage_visitors` documents to estimate interacting browsers; each contains a hashed random identifier and first-seen day. The latter two collections contain short-lived counters and execution leases. Calendar events should not appear in Atlas. The manually created `CalendarData` collection is not used by this app and can remain empty or be deleted in Atlas.
-
 ## Website extraction
 
 The extractor reads ordinary public content only. It does not log in, use a browsing bot, bypass access controls, or inspect private pages. It performs deterministic passes over iCalendar feeds, Schema.org JSON-LD, HTML `<time>` elements, common date/time phrases, and text schedule patterns. Every candidate can be edited or skipped before it becomes a local calendar event.
